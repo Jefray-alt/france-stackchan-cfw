@@ -12,25 +12,30 @@ dependency on the first run. No CoreS3 is needed and this command never uploads.
 
 The native build compiles production RobotStateMachine.cpp, RobotAudio.cpp,
 TranscriptionProtocol.cpp and TranscriptionUpload.cpp. It excludes Arduino main,
-RobotController, the RobotTranscription RTOS/socket adapter, FaceRenderer and real
-M5Unified. Audio uses test/support driver/heap/clock fixtures only in the native
+the RobotTranscription RTOS/socket adapter, FaceRenderer and real M5Unified.
+The separate controller-lifecycle fixture compiles production RobotController.cpp
+with real RobotAudio and fixture transport/renderer methods using their real
+class declarations. Audio uses test/support driver/heap/clock fixtures only in the native
 include path. TranscriptionUpload uses the same nonblocking I/O interface in the
-real socket worker and the native socket fixture. Tests exercise actual ring,
-HTTP chunk framing, partial-write offsets, concurrent response parsing and
-cancellation decisions; they do not duplicate those production algorithms.
+real socket worker and native fixtures. They exercise production ring ownership,
+masked WebSocket wire frames, partial-write offsets, bounded receive parsing and
+cancellation, without duplicating those algorithms.
 
-The 22 controller cases use explicit uint32_t timestamps and individual press
-events, with no real sleeps. They cover readiness rejection, ten repeated
-capture/result cycles, busy/held presses, idle-only sleep, repeated wake/fresh
-presses, once-only finalization/completion/failure signals, stale/late IDs,
-acknowledgment-coincident busy taps, and admission held during cleanup. Capture
-progress continues for 70 simulated seconds, then times out at 1000 ms without
-a completed microphone frame (999 ms remains healthy). Actual completion time,
-rather than delayed main observation, drives this clock, including unsigned
-rollover. The 29999/30000 ms result deadline starts only at valid capture end.
-Worker failures while listening and coincident with RECORDED/NO_SPEECH win once;
-early or late CANCELLED acknowledgment after quiet capture cannot become a
-second error. An already available final result still passes through THINKING.
+Controller cases use explicit uint32_t timestamps and individual press events.
+Preparation cases call update directly and assert idle/no microphone before
+ready, busy/double-tap rejection, request IDs allocated at the initial tap,
+10-second readiness expiry, one failure, and cleanup/late-result admission.
+Capture regression cases model an immediately ready gateway and successful stream
+attachment. Readiness requests capture while remaining IDLE; captureAttached(now)
+acknowledges successful microphone startup and ring attachment before LISTENING.
+The controller-lifecycle cases verify microphone/attachment failure never displays
+LISTENING and 1,500 ms startup work does not consume the progress watchdog.
+They cover ten capture/result cycles, busy/held presses, idle sleep and repeated
+wake/fresh taps, once-only completion/failure, stale IDs and cleanup acknowledgment.
+The one-second progress watchdog starts after attachment, follows actual driver
+completion rather than delayed observation, and handles rollover and 70-second
+capture. The 30-second thinking deadline starts at capture end and wins over a
+result at its exact boundary.
 
 The eight bounded test_audio cases retain record/replay regression coverage:
 queued 20 ms frames, the exact ten-second standalone sample cap, initial quiet,
@@ -41,56 +46,56 @@ retry, delayed driver callback, and joined capture-tail truncation. Their test
 access fixture reaches the private clip boundary without replacing production
 RobotTranscription with a competing class definition.
 
-The 12 test_stream cases use the real audio ring, upload helper and response
-parser. They verify 70 seconds of speech plus three seconds of exact silence
-tail with byte-for-byte little-endian PCM through ring wrap, a single 40,960-byte
-allocation, and no firmware/backend-length cap in capture. They cover driver
-release before classification, partial PCM keeping a slot immutable, and slot
-requeue immediately after its last PCM byte, even before a stalled HTTP suffix or
-any response. Slow classification excludes extra captured tail; a final chunk
-cannot precede microphone join. Initial quiet and brief noise cancel without a
-final chunk; delayed onset and cumulative 120 ms activity preserve the existing
-windows. Exhaustion, allocation/start/refill/stopped-driver failures, live
-fragmented HTTP 413, EOF, failed writes and premature HTTP 200 use abort paths.
-Logical cancellation stops the microphone and holds admission until the fixture
-acknowledges socket cleanup. Write progress resets the five-second stall clock;
-first-response and partial-response waits exercise 25- and five-second limits,
-including rollover. A status line begun before the terminal chunk remains
-premature when its CRLF/headers/body arrive afterward. Readable data cannot
-bypass the exact 25-second first-response or five-second response-idle expiry;
-24999/4999 ms controls still succeed, including unsigned rollover. Repeated
-starts reuse the ring.
+The WebSocket test_stream cases use the real audio ring, incremental adapter and
+voice parser. They cover every split of coalesced upgrade+ready, expected
+Sec-WebSocket-Accept and bounded header validation, delayed/missing readiness,
+70-second ordered PCM through ring wrap, exact joined tail then one audio.stop,
+partial masked-frame writes retaining immutable slots, quiet/noise cancellation,
+ring exhaustion and driver errors. Fragmented text with interleaved ping/pong,
+embedded NUL, gateway error, malformed/early transcripts, EOF, masked server frames,
+RSV/opcodes/control/length rejection, fragmented aggregate bounds and cancellation
+during an I/O callback all run through production code. Absolute five-second
+frame-send deadlines reject trickle backpressure. First-result 24999/25000 ms
+and fragmented-message 4999/5000 ms boundaries reject late readable data; control
+pings cannot keep a stalled text message alive. Complete ignored events restore
+the original 25-second first-result deadline rather than leaving the partial-text
+five-second timer active. Coalesced pings keep the latest pending Pong payload,
+including while a partially emitted PCM frame holds the write boundary.
 
-The seven HTTP test_transcription cases exercise the bounded parser: numeric IPv4
-URLs, fragmented multilingual UTF-8, empty/max-size results and embedded NUL,
-HTTP rejection/redirects, incomplete bodies, malformed/ambiguous framing,
-media/encoding rejection, fixed header/line/body limits, canary-protected output,
-and invalid/overlong/surrogate/out-of-range UTF-8.
+Before completing stop, the adapter drains currently readable input to would-block
+within a shared per-poll budget of 256 bytes and 16 reads. Exhausting that budget
+defers stop to another cooperative poll. Tests place premature text behind 257
+control bytes, inject input during the final PCM write, and queue it behind a
+partially sent stop. An empty nonblocking read establishes the currently observed
+boundary; later network arrivals cannot be globally ordered against a local write.
+Both session and attached-audio cancellation are rechecked after each read before
+parsing its returned bytes, and immediately before writes after the stop drain.
+Read-callback regressions cover would-block/data returns and partially sent stop:
+cancellation emits no further bytes and wins over a readable early transcript.
+Preparation cancellation starts
+no mic and never sends stop. Cleanup acknowledgment in the fixture models the
+point at which the real socket owner has stopped reading and closed.
 
-Nine additional voice-protocol cases preserve that HTTP coverage while testing
-the WebSocket migration codec. They cover numeric ws:// endpoints with the exact
-/v1/voice path, default/explicit ports, rejected TLS/credentials/query/fragment,
-the exact audio.stop JSON, ready/error/ignored events, all JSON escapes,
-multilingual UTF-8 and surrogate pairs, embedded NUL with explicit decoded
-length, empty and maximum-size transcripts, every fragment split size, deferred
-final-fragment parsing, reset and latched status. Canary-protected buffers check
-the 2,048-byte decoded limit and the independent 12,544-byte aggregate JSON
-limit, including a full transcript encoded as \uXXXX. The codec rejects malformed
-JSON and UTF-8 anywhere in the message, unpaired/invalid surrogates, duplicate
-root type/text fields and container nesting deeper than 16. Valid unknown events
-are ignored only after their whole JSON payload has been validated. The caller
-owns message/text storage, so the worker can keep both off its small task stack.
-These codec tests do not exercise WebSocket wire framing or socket operations.
+The nine voice-codec cases cover numeric ws:// endpoints and exact /v1/voice,
+default/explicit ports, unsupported TLS/credentials/query/fragment, exact stop
+JSON, ready/error/ignored events, JSON escapes, multilingual UTF-8 and surrogate
+pairs, embedded NUL with explicit length, empty/maximum transcripts, every fragment
+split, final-fragment parsing, reset and latched status. Canary buffers verify
+2,048 decoded bytes and 12,544 assembled JSON bytes, including full \uXXXX
+expansion. Malformed JSON/UTF-8, invalid surrogates, duplicate root type/text and
+nesting beyond 16 fail. Valid unknown events are ignored after full validation.
+The obsolete HTTP codec and HTTP-only firmware tests were removed; the bundled
+backend keeps its independent Node regression tests.
 
 Firmware compile check (also no upload):
 
     pio run -e m5stack-cores3
 
 Validate both missing configuration and a configured build: an unconfigured
-link can discard the worker and hide integration errors. Use a temporary dummy
-LocalConfig.h only when no existing local configuration is present; never
-replace or read credentials for this check. See the streaming plan for the
-recorded build commands, resolved dependencies and memory output.
+link can discard the worker and hide integration errors. Use a clean temporary
+source copy that excludes the ignored real LocalConfig.h,
+then create dummy WS settings only in that copy. Never read or replace existing
+credentials. See the WebSocket plan for commands, dependencies and memory output.
 
 Native fixtures model driver completion and socket acceptance, not I2S/DMA
 continuity, FreeRTOS queue publication or scheduling, real connect/close calls,
@@ -98,7 +103,8 @@ exceptional lwIP close delays, Wi-Fi memory use or physical timing. In particula
 manual fixture cleanup acknowledgment proves the shared audio admission rule,
 not SDK close behavior. Configured compilation/linking checks the real adapter;
 physical runtime validation remains necessary. Serial output, microphone quality,
-first backend PCM versus capture end, queue high-water, minimum internal heap,
+tap-to-listening delay, first gateway PCM versus capture end, queue high-water,
+minimum internal heap,
 PSRAM use, repeated Wi-Fi loss/recovery, long stalls, touch, blink and sleep/wake
-remain device checks in docs/plan/stream-audio-while-speaking.md. No device upload
+remain device checks in docs/plan/websocket-transcription.md. No device upload
 is part of these commands, and a build does not prove hardware behavior.

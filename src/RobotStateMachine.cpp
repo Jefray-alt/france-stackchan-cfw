@@ -5,6 +5,8 @@ void RobotStateMachine::begin(uint32_t now)
   state = RobotState::IDLE;
   lastStateChange = now;
   activeRequestId = 0;
+  preparing = false;
+  startingCapture = false;
   lastCaptureProgressAt = now;
   lastCompletedFrames = 0;
   requestedActions = Actions{};
@@ -25,16 +27,53 @@ bool RobotStateMachine::setState(RobotState newState, uint32_t now)
 
 bool RobotStateMachine::fail(Failure failure, uint32_t now)
 {
+  preparing = false;
+  startingCapture = false;
   currentFailure = failure;
   // Failed idle admission also refreshes inactivity without a face transition.
   lastStateChange = now;
   return setState(RobotState::IDLE, now);
 }
 
+bool RobotStateMachine::captureAttached(uint32_t now)
+{
+  if (!preparing || !startingCapture)
+  {
+    return false;
+  }
+  preparing = false;
+  startingCapture = false;
+  lastCaptureProgressAt = now;
+  lastCompletedFrames = 0;
+  return setState(RobotState::LISTENING, now);
+}
+
 bool RobotStateMachine::update(bool wasPressed, uint32_t now, const Inputs& inputs)
 {
   requestedActions = Actions{};
   currentFailure = Failure::NONE;
+
+  if (preparing)
+  {
+    if (!startingCapture && static_cast<uint32_t>(now - preparationStartedAt) >= 10000)
+    {
+      return fail(Failure::TRANSCRIPTION_TIMED_OUT, now);
+    }
+    if (inputs.resultRequestId == activeRequestId && inputs.resultStatus != ResultStatus::NONE)
+    {
+      return fail(Failure::TRANSCRIPTION_FAILED, now);
+    }
+    if (startingCapture && inputs.audioStatus == RobotAudio::Status::FAILED)
+    {
+      return fail(Failure::CAPTURE_FAILED, now);
+    }
+    if (!startingCapture && inputs.sessionReady)
+    {
+      startingCapture = true;
+      requestedActions.startRecording = true;
+    }
+    return false;
+  }
 
   if (state == RobotState::LISTENING)
   {
@@ -110,10 +149,12 @@ bool RobotStateMachine::update(bool wasPressed, uint32_t now, const Inputs& inpu
     {
       ++activeRequestId;
     }
-    lastCaptureProgressAt = now;
-    lastCompletedFrames = 0;
-    requestedActions.startRecording = true;
-    return setState(RobotState::LISTENING, now);
+    preparing = true;
+    startingCapture = false;
+    preparationStartedAt = now;
+    lastStateChange = now;
+    requestedActions.startSession = true;
+    return false;
   }
 
   if (static_cast<uint32_t>(now - lastStateChange) >= 30000)

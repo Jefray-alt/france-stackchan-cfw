@@ -25,7 +25,7 @@ public:
     CONNECT_FAILED,
     IO_FAILED,
     TIMED_OUT,
-    HTTP_REJECTED,
+    GATEWAY_REJECTED,
     MALFORMED_RESPONSE,
     RESPONSE_TOO_LARGE,
     INVALID_UTF8
@@ -45,7 +45,6 @@ public:
   {
     uint32_t requestId = 0;
     Error error = Error::NONE;
-    uint16_t httpStatus = 0;
     size_t textLength = 0;
     // Use textLength when printing; valid UTF-8 can include embedded NUL.
     char text[TranscriptionProtocol::kMaxTranscriptBytes + 1] = {};
@@ -59,20 +58,25 @@ public:
 
   Error begin();
   Readiness readiness() const;
-  Error startStream(RobotAudio& audio, uint32_t requestId);
+  Error startSession(RobotAudio& audio, uint32_t requestId, uint32_t acceptedAt);
+  bool captureReady() const;
+  Error attachStream();
+  void cancel();
   // Errors become visible before a potentially delayed socket-close acknowledgment.
   Error activeError() const;
   // Release is acknowledged only here, after socket close and the last read of
   // the ring. Poll even after a logical interaction timeout; discard stale IDs.
   // No retry or new recording is allowed while hasPendingRequest() is true.
   bool poll(Result& result);
-  bool hasPendingRequest() const { return borrowedAudio != nullptr; }
+  bool hasPendingRequest() const { return pending; }
   static const char* errorMessage(Error error);
 
 private:
   struct Runtime;
   Runtime* runtime = nullptr;
-  RobotAudio* borrowedAudio = nullptr;
+  RobotAudio* requestedAudio = nullptr;
+  bool pending = false;
+  bool borrowed = false;
   Error initializationError = Error::NOT_CONFIGURED;
   bool began = false;
 

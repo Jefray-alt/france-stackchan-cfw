@@ -20,7 +20,14 @@ void tearDown()
 
 bool tick(bool pressed, uint32_t now, Inputs inputs = Inputs{})
 {
-  return machine.update(pressed, now, inputs);
+  const bool changed = machine.update(pressed, now, inputs);
+  if (machine.actions().startSession)
+  {
+    inputs.sessionReady = true; // Existing capture cases use an immediately ready gateway.
+    machine.update(false, now, inputs);
+    return machine.captureAttached(now); // Model successful mic startup + ring attachment.
+  }
+  return changed;
 }
 
 Inputs audio(AudioStatus status)
@@ -520,9 +527,93 @@ void test_capture_finalization_and_worker_failure_or_cancel_ordering()
   assertNoActions();
 }
 
+void test_tap_waits_idle_for_gateway_before_starting_microphone()
+{
+  machine.begin(100);
+  machine.update(true, 100, Inputs{});
+  assertState(RobotState::IDLE);
+  TEST_ASSERT_FALSE(machine.actions().startRecording);
+  TEST_ASSERT_EQUAL_UINT32(1, machine.requestId());
+  TEST_ASSERT_FALSE(machine.update(true, 5100, Inputs{}));
+  assertState(RobotState::IDLE);
+  TEST_ASSERT_FALSE(machine.didFail());
+}
+
+void test_preparation_ignores_busy_taps_starts_watchdog_after_attachment()
+{
+  for (uint32_t start : {100u, 0xFFFFF000u})
+  {
+    machine.begin(start);
+    TEST_ASSERT_FALSE(machine.update(true, start, Inputs{}));
+    TEST_ASSERT_TRUE(machine.actions().startSession);
+    const uint32_t id = machine.requestId();
+    Inputs pending;
+    pending.requestPending = true;
+    for (uint32_t wait : {1u, 1000u, 8000u, 9998u})
+    {
+      TEST_ASSERT_FALSE(machine.update(true, start + wait, pending));
+      TEST_ASSERT_FALSE(machine.actions().startSession);
+      TEST_ASSERT_FALSE(machine.actions().startRecording);
+      TEST_ASSERT_FALSE(machine.didFail());
+      TEST_ASSERT_EQUAL_UINT32(id, machine.requestId());
+      assertState(RobotState::IDLE);
+    }
+    pending.sessionReady = true;
+    TEST_ASSERT_FALSE(machine.update(true, start + 9999, pending));
+    TEST_ASSERT_TRUE(machine.actions().startRecording);
+    TEST_ASSERT_FALSE(machine.actions().startSession);
+    assertState(RobotState::IDLE);
+    TEST_ASSERT_FALSE(machine.update(true, start + 11499, pending));
+    TEST_ASSERT_FALSE(machine.actions().startRecording); // Startup isn't requested twice.
+    TEST_ASSERT_FALSE(machine.didFail());
+    TEST_ASSERT_TRUE(machine.captureAttached(start + 11499));
+    assertState(RobotState::LISTENING);
+    TEST_ASSERT_FALSE(machine.captureAttached(start + 11500)); // Ignore duplicate acknowledgment.
+    TEST_ASSERT_FALSE(machine.update(false, start + 12498, pending));
+    TEST_ASSERT_TRUE(machine.update(false, start + 12499, pending));
+    assertFailure(Failure::CAPTURE_TIMED_OUT);
+    TEST_ASSERT_FALSE(machine.update(true, start + 12500, pending));
+    assertNoActions();
+  }
+}
+
+void test_preparation_timeout_or_worker_failure_reports_once_and_blocks_until_ack()
+{
+  for (bool timeout : {false, true})
+  {
+    machine.begin(100);
+    machine.update(true, 100, Inputs{});
+    const uint32_t id = machine.requestId();
+    Inputs pending;
+    pending.requestPending = true;
+    pending.resultRequestId = id;
+    if (!timeout) pending.resultStatus = ResultStatus::FAILED;
+    pending.sessionReady = true; // A failure/deadline takes precedence over readiness.
+    const uint32_t endedAt = timeout ? 10100 : 200;
+    TEST_ASSERT_FALSE(machine.update(true, endedAt, pending));
+    assertFailure(timeout ? Failure::TRANSCRIPTION_TIMED_OUT : Failure::TRANSCRIPTION_FAILED);
+    assertState(RobotState::IDLE);
+    TEST_ASSERT_FALSE(machine.actions().startRecording);
+    pending.resultStatus = ResultStatus::NONE;
+    TEST_ASSERT_FALSE(machine.update(true, endedAt + 1, pending));
+    TEST_ASSERT_FALSE(machine.didFail());
+    pending.requestPending = false;
+    pending.resultStatus = ResultStatus::TRANSCRIPT;
+    TEST_ASSERT_FALSE(machine.update(true, endedAt + 2, pending));
+    assertNoActions();
+    TEST_ASSERT_FALSE(machine.update(false, endedAt + 3, Inputs{}));
+    TEST_ASSERT_FALSE(machine.update(true, endedAt + 4, Inputs{}));
+    TEST_ASSERT_TRUE(machine.actions().startSession);
+    TEST_ASSERT_EQUAL_UINT32(id + 1, machine.requestId());
+  }
+}
+
 int main()
 {
   UNITY_BEGIN();
+  RUN_TEST(test_tap_waits_idle_for_gateway_before_starting_microphone);
+  RUN_TEST(test_preparation_ignores_busy_taps_starts_watchdog_after_attachment);
+  RUN_TEST(test_preparation_timeout_or_worker_failure_reports_once_and_blocks_until_ack);
   RUN_TEST(test_capture_finalization_and_worker_failure_or_cancel_ordering);
   RUN_TEST(test_capture_progress_has_no_total_deadline_and_uses_actual_frame_time);
   RUN_TEST(test_backend_rejection_during_capture_stops_listening_once);

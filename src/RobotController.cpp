@@ -47,12 +47,11 @@ void RobotController::update()
   inputs.lastCompletedFrameAt = audio.lastCompletedFrameAt();
   inputs.transcriptionReady = readiness == RobotTranscription::Readiness::READY;
   inputs.requestPending = transcription.hasPendingRequest();
+  inputs.sessionReady = transcription.captureReady();
   RobotTranscription::Error error = unavailableError(readiness);
-  uint16_t httpStatus = 0;
   if (hasTranscriptionResult)
   {
     error = transcriptionResult.error;
-    httpStatus = transcriptionResult.httpStatus;
     inputs.resultRequestId = transcriptionResult.requestId;
     inputs.resultStatus = error == RobotTranscription::Error::CANCELLED
         ? RobotStateMachine::ResultStatus::CANCELLED
@@ -69,13 +68,24 @@ void RobotController::update()
   }
 
   const bool changed = stateMachine.update(wasPressed, millis(), inputs);
-  applyDecision(changed, error, httpStatus);
+  applyDecision(changed, error);
   if (stateMachine.getState() == RobotState::IDLE)
   {
     hasTranscriptionResult = false;
   }
 
-  if (stateMachine.actions().startRecording)
+  if (stateMachine.actions().startSession)
+  {
+    const auto admission = transcription.startSession(audio, stateMachine.requestId(), now);
+    if (admission != RobotTranscription::Error::NONE)
+    {
+      inputs = RobotStateMachine::Inputs{};
+      inputs.resultRequestId = stateMachine.requestId();
+      inputs.resultStatus = RobotStateMachine::ResultStatus::FAILED;
+      applyDecision(stateMachine.update(false, millis(), inputs), admission);
+    }
+  }
+  else if (stateMachine.actions().startRecording)
   {
     if (!audio.startStreaming())
     {
@@ -85,13 +95,19 @@ void RobotController::update()
     }
     else
     {
-      const auto admission = transcription.startStream(audio, stateMachine.requestId());
-      if (admission != RobotTranscription::Error::NONE)
+      const auto attached = transcription.attachStream();
+      if (attached != RobotTranscription::Error::NONE)
       {
         inputs = RobotStateMachine::Inputs{};
         inputs.resultRequestId = stateMachine.requestId();
         inputs.resultStatus = RobotStateMachine::ResultStatus::FAILED;
-        applyDecision(stateMachine.update(false, millis(), inputs), admission);
+        applyDecision(stateMachine.update(false, millis(), inputs), attached);
+      }
+      else
+      {
+        // The listening cue and progress watchdog follow successful microphone
+        // startup and the worker's ring attachment, using the post-start clock.
+        applyDecision(stateMachine.captureAttached(millis()));
       }
     }
   }
@@ -100,7 +116,7 @@ void RobotController::update()
 }
 
 void RobotController::applyDecision(bool stateChanged,
-    RobotTranscription::Error error, uint16_t httpStatus)
+    RobotTranscription::Error error)
 {
   using Failure = RobotStateMachine::Failure;
   switch (stateMachine.failure())
@@ -114,10 +130,6 @@ void RobotController::applyDecision(bool stateChanged,
     case Failure::TRANSCRIPTION_UNAVAILABLE:
     case Failure::TRANSCRIPTION_FAILED:
       Serial.printf("Transcription failed: %s", RobotTranscription::errorMessage(error));
-      if (httpStatus != 0)
-      {
-        Serial.printf(" (HTTP %u)", static_cast<unsigned>(httpStatus));
-      }
       Serial.println();
       break;
     case Failure::TRANSCRIPTION_TIMED_OUT:
@@ -145,6 +157,7 @@ void RobotController::applyDecision(bool stateChanged,
     // Join the microphone immediately; the ring borrow remains until poll()
     // acknowledges the socket close, even after a logical result timeout.
     audio.stop();
+    transcription.cancel();
   }
 
   if (stateChanged)

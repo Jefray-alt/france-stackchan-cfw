@@ -15,8 +15,6 @@ namespace TranscriptionProtocol
     uint16_t port = 80;
   };
 
-  bool parseBaseUrl(const char* url, Endpoint& endpoint);
-
   constexpr char kVoicePath[] = "/v1/voice";
   constexpr char kAudioStopMessage[] = "{\"type\":\"audio.stop\"}";
   // A transcript can use six JSON bytes (\uXXXX) per decoded ASCII byte.
@@ -61,40 +59,4 @@ namespace TranscriptionProtocol
     VoiceStatus currentStatus = VoiceStatus::READING;
   };
 
-  enum class ParseStatus
-  {
-    READING,
-    COMPLETE,
-    HTTP_ERROR,
-    MALFORMED,
-    TOO_LARGE,
-    INVALID_UTF8
-  };
-
-  // The caller supplies kMaxTranscriptBytes + 1 bytes, alive for this parser.
-  class ResponseParser
-  {
-  public:
-    explicit ResponseParser(char* text);
-    ParseStatus feed(const uint8_t* bytes, size_t count);
-    ParseStatus status() const { return currentStatus; }
-    uint16_t httpStatus() const { return statusCode; }
-    size_t textLength() const { return bodyBytes; }
-
-  private:
-    char* text;
-    char line[kMaxLineBytes + 1] = {};
-    size_t lineBytes = 0;
-    size_t headerBytes = 0;
-    size_t contentLength = 0;
-    size_t bodyBytes = 0;
-    uint16_t statusCode = 0;
-    ParseStatus currentStatus = ParseStatus::READING;
-    bool sawCr = false;
-    bool inBody = false;
-    bool haveLength = false;
-    bool haveType = false;
-
-    void finishLine();
-  };
 }

@@ -1,7 +1,11 @@
-# Local transcription test backend
+# Legacy HTTP transcription test backend
 
-A disposable Node.js 24 service for the CoreS3's streamed and fixed-length
-recordings. It runs local `whisper-cli` once per accepted request. There are no
+This service supports earlier HTTP firmware and standalone local Whisper tests.
+The current WebSocket firmware uses the external StackChan gateway at `/v1/voice`
+and cannot connect to this service. See the [firmware setup](../README.md#gateway-and-local-configuration).
+
+A disposable Node.js 24 service for streamed and fixed-length HTTP recordings.
+It runs local `whisper-cli` once per accepted request. There are no
 npm packages, API keys, remote inference requests, or saved recordings. Setup downloads source
 and model weights; inference works without internet afterward.
 
@@ -147,7 +151,7 @@ no speech detector. An empty successful transcript is valid. See the
 [silence-stop plan](../docs/plan/speech-silence-stop.md) for evidence and device
 checks.
 
-## CoreS3 and replacement contract
+## Legacy CoreS3 and replacement HTTP contract
 
 For a trusted LAN test, set `HOST` to the computer's LAN IP address or `0.0.0.0`
 and permit inbound TCP on the selected port. Configure the computer's numeric
@@ -156,7 +160,7 @@ LAN IPv4 address as the firmware backend base URL, for example
 the computer. This testing service uses plain HTTP on a trusted LAN and has no
 public hosting or authentication scope. Audio stays on the device/computer path.
 
-Update this backend before installing the streaming firmware. Legacy
+For older HTTP firmware, update this backend before installing it. Legacy
 64,000-byte and variable-length fixed-length requests remain valid. A replacement
 service only needs the following contract and an updated device base URL;
 Whisper flags and local paths never reach the device:

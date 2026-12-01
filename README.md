@@ -2,13 +2,11 @@
 
 Custom firmware for an M5Stack CoreS3, built with PlatformIO, the Arduino
 framework, and M5Unified. The current source implements a touch-driven face
-with idle, listening, thinking, and sleeping interaction states. An idle tap
-streams microphone frames to a disposable local Whisper backend until a
-sustained pause, with no firmware recording-duration cap. The returned transcript appears once in Serial.
-The earlier bounded tap-to-transcribe path was confirmed on CoreS3 on 2026-11-24;
-the new streaming path still needs device validation. See the
-[device confirmation](docs/plan/speech-silence-stop.md#cores3-validation-follow-up).
-Earlier local audio record/replay was user-validated on 2026-11-24.
+with idle, listening, thinking, and sleeping interaction states. An idle tap opens a fresh WebSocket to the StackChan voice gateway. Speak when
+the listening face appears; the returned final transcript appears once in Serial.
+The WebSocket path still needs CoreS3 and live upstream validation. Earlier local
+record/replay and HTTP transcription were user-validated on 2026-11-24; those
+observations do not validate this transport migration.
 
 ## Repository
 
@@ -18,8 +16,8 @@ Earlier local audio record/replay was user-validated on 2026-11-24.
 - `src/RobotStateMachine.cpp`: hardware-independent state and inactivity decisions.
 - `src/RobotAudio.cpp`: reusable PSRAM capture ring, bounded record/replay clip, and audio lifecycle.
 - `src/RobotTranscription.cpp`: persistent Wi-Fi/socket worker and stream/result handoff.
-- `src/TranscriptionUpload.cpp`: incremental chunked upload and concurrent response handling.
-- `src/TranscriptionProtocol.cpp`: fixed-size HTTP framing and UTF-8 validation.
+- `src/TranscriptionUpload.cpp`: bounded WebSocket upgrade, masked frames and concurrent receive handling.
+- `src/TranscriptionProtocol.cpp`: bounded gateway JSON messages and UTF-8 validation.
 - `src/FaceRenderer.cpp`: face drawing and blink timing.
 - `include/`: project headers and the shared `RobotState` enum.
 - `lib/`: project-specific libraries; currently contains a placeholder README.
@@ -81,112 +79,109 @@ in `include/RobotState.h`.
 
 ### Tap to transcribe
 
-Update the [local backend](backend/README.md) before using this streaming firmware.
-It supports HTTP/1.1 chunked PCM while preserving fixed-length compatibility.
-Configure Wi-Fi as below. Tap while idle, then speak during the 16 kHz mono
-capture. Start within three seconds. Three consecutive seconds of silence after
-activity ends capture; shorter pauses keep it open. Leading and trailing audio
-through the exact silence-stop frame are sent in order while capture runs.
-There is no firmware duration or upload-length cap. The placeholder backend
-currently accepts at most 1,920,000 PCM bytes (60 seconds including silence),
-with five-second body-idle and 65-second total body deadlines. A live backend
-rejection stops capture and reports an error; audio is never retried automatically.
+Configure the [StackChan gateway](https://github.com/Jefray-alt/stackchan-http-gateway-node/tree/27b75ab7dbc7581b95579076ce833cb184310716/server)
+and Wi-Fi as below. Tap while idle and wait for the listening face before
+speaking. The face remains idle and blinking while the worker opens a fresh
+WebSocket and waits for `audio.ready`, with a ten-second total preparation limit.
+It stays idle through microphone startup and ring attachment; only their success
+publishes listening and starts the microphone progress watchdog. Busy taps during preparation, capture, thinking and cleanup are ignored.
 
-The face stays listening during capture and changes to thinking after a valid
-capture ends. The service runs Whisper only after the final HTTP chunk. Success
-prints `Transcript: <text>` once, preserving UTF-8 bytes, then returns idle.
-A quiet tap, less than 120 ms of detected activity, or an empty transcript
-prints `No speech detected` once. Quiet or brief-noise capture closes the
-partially uploaded request without its final chunk, so the backend discards it
-without inference. Capture failures and timeouts use the same cancellation path.
-There is no automatic replay. The separate `startRecording()`/`startPlayback()`
-API remains available with its reusable ten-second clip and finalized sample count.
+Capture uses signed 16-bit little-endian mono PCM at 16 kHz. Start speaking within
+three seconds; three consecutive seconds of silence after activity ends capture.
+Shorter pauses keep it open. Each 20 ms frame is one 640-byte binary WebSocket
+message. Leading audio and the exact final silence frame arrive in order before
+one `{"type":"audio.stop"}` message. There is no firmware duration cap.
+The face changes to thinking at valid capture end. One final gateway transcript
+prints as `Transcript: <text>`, then the face returns idle.
 
-Detection uses mean absolute energy on 20 ms frames with a threshold of
-100 PCM units. The threshold and sample-based windows are tunable in
-`include/RobotAudio.h`. Detailed tuning observations for quiet speech and room
-noise remain unrecorded. Steady noise can keep the energy gate open, and Whisper
-can produce text from noise. AI response and generated audio remain later work.
+A quiet tap, less than 120 ms of detected activity, or an empty transcript prints
+`No speech detected` once. Quiet/noise capture and local cancellation close the
+connection without `audio.stop`, so no upstream commit is requested. There is no
+automatic replay. The standalone `startRecording()`/`startPlayback()` API retains
+its reusable ten-second clip.
 
-Busy presses and held touches do not queue recordings. After 30 seconds idle,
-the face sleeps; a sleeping press wakes to idle, and the next distinct press
-records. Completion and failure refresh inactivity. A disconnected or
-unconfigured idle press prints a diagnostic without capturing audio for later.
-Capture fails after one second without a completed microphone frame, measured
-from capture start or the last driver completion. A healthy stream can continue
-past eleven seconds. A separate 30-second result deadline starts after valid
-capture ends. Failures print one diagnostic and return idle. After cancellation
-or a request timeout,
-new recordings remain blocked until the worker acknowledges socket cleanup;
-late transcripts are discarded. Retry with a fresh press after cleanup and
-connectivity recovery. M5Unified driver cleanup and SDK socket close may wait
-inside library calls; a logical watchdog does not preempt those calls.
+Detection uses mean absolute energy on 20 ms frames with a threshold of 100 PCM
+units. Tune the threshold and sample windows in `include/RobotAudio.h` on CoreS3.
+Steady noise can keep capture open and transcription can produce text from noise.
+AI replies and generated audio remain later work.
 
-### Local transcription setup
+After 30 seconds idle the face sleeps. A sleeping tap wakes to idle; the next
+distinct tap starts a session. Completion and failure refresh inactivity. A
+disconnected or unconfigured tap prints a diagnostic without recording.
+The one-second microphone progress watchdog starts only when capture starts and
+uses actual frame-completion time. A separate 30-second thinking deadline starts
+at valid capture end. Failures print one diagnostic and return idle. Late results
+are discarded, and a new distinct tap is required after worker cleanup.
 
-The disposable [backend setup](backend/README.md) describes installing local
-Whisper, choosing a model and starting the Node service. Inference needs no
-internet after setup. With configuration, the controller starts the persistent
-network worker at boot without waiting for Wi-Fi association.
+### Gateway and local configuration
 
-Copy the firmware example and edit only the ignored local copy:
+This firmware requires the existing WebSocket gateway at pinned revision
+`27b75ab7dbc7581b95579076ce833cb184310716`, its internet connection, and an
+`OPENAI_API_KEY` on the gateway host. Follow its
+[server setup](https://github.com/Jefray-alt/stackchan-http-gateway-node/blob/27b75ab7dbc7581b95579076ce833cb184310716/server/README.md),
+install its packages and set the key in the gateway environment before starting
+it. The voice endpoint is `/v1/voice`; the gateway resamples PCM to 24 kHz and uses
+OpenAI Realtime transcription. Permit inbound TCP on the selected gateway port.
+The bundled [HTTP Whisper backend](backend/README.md) remains a legacy test
+service and cannot serve this firmware's WebSocket sessions.
+
+Copy the example only when creating your local configuration:
 
 ```sh
 cp include/LocalConfig.example.h include/LocalConfig.h
 ```
 
 Set `ROBOT_WIFI_SSID`, `ROBOT_WIFI_PASSWORD` (empty for an open network), and
-`ROBOT_TRANSCRIPTION_BASE_URL`. The URL must be `http://` plus the computer's
-numeric LAN IPv4 address, an optional port, and an optional trailing slash;
-for example `http://192.168.1.23:3000`. Paths, queries, hostnames, HTTPS and
-redirects are unsupported. Bind the backend to the computer's LAN address or
-`0.0.0.0` as described in its README. `localhost` on CoreS3 refers to CoreS3,
-not the computer. This plain HTTP path is for a trusted LAN. Never commit
-`include/LocalConfig.h` or real Wi-Fi credentials; only the placeholder example
-is tracked. Missing configuration still compiles; an idle transcription press
-reports it as unconfigured, and face/sleep/wake remain usable.
+`ROBOT_TRANSCRIPTION_WS_URL`, for example `ws://192.168.1.23:3000/v1/voice`.
+When migrating an existing ignored header, replace `ROBOT_TRANSCRIPTION_BASE_URL`
+with this new key and WebSocket URL. The old HTTP key leaves transcription
+unconfigured. Use numeric LAN IPv4, optional port (default 80), and the exact
+`/v1/voice` path. Hostnames, TLS, credentials in URLs, queries and fragments are
+unsupported. `localhost` on CoreS3 refers to CoreS3, not the gateway computer.
+This plain WebSocket transport is for a trusted LAN. Keep real Wi-Fi credentials
+and gateway API keys out of committed files; the API key belongs only on the
+gateway. Missing configuration still compiles and face/sleep/wake stay usable.
 
-One persistent worker schedules Wi-Fi attempts every ten seconds without
-waiting for association in the main loop. A disconnected idle tap fails
-immediately. A ready tap starts capture and one HTTP/1.1 chunked
-`POST /v1/transcriptions` together, with `application/octet-stream` and no
-`Content-Length`. The streaming path allocates a long-lived 64-frame PSRAM ring:
-40,960 PCM bytes, or 1.28 seconds at 16 kHz, 16-bit mono. It allocates no full
-clip. The driver releases each 320-sample frame before main-task classification
-publishes it to the worker. A partially written frame remains immutable until
-all PCM bytes are accepted by the socket; the slot can then be reused without
-a backend acknowledgment. Queue exhaustion fails the whole session rather than
-block capture or transcribe audio with gaps.
+One persistent worker schedules Wi-Fi attempts every ten seconds. Socket I/O
+runs off the interaction loop using the existing nonblocking lwIP adapter; no
+additional WebSocket dependency is required. Connect, upgrade and readiness share
+the ten-second preparation deadline. Each outbound frame must finish within
+five seconds, including trickle writes. First result text data may arrive up to
+25 seconds after stop, within the controller's 30-second thinking limit. Partial
+frames/messages time out after five seconds without progress; pings cannot
+extend a stalled text message. A valid ignored event resumes the original
+25-second first-result wait. No redirects or automatic retries are performed.
 
-The worker checks incoming responses and disconnects during capture, including
-while writes stall. Its nonblocking socket has a one-second connection limit,
-a five-second stalled-I/O limit, and a 25-second first-response wait after the
-final chunk for local inference. There is no total request clock starting at
-capture admission. HTTP response headers are limited to 1,024 bytes total and
-255 bytes per line; successful plain UTF-8 text is limited to 2,048 bytes, with
-explicit Content-Length and no transfer/content encoding. No redirects or
-automatic request retries are performed.
+The capture ring contains 64 PSRAM frames: 40,960 PCM bytes or 1.28 seconds.
+Driver release precedes main-task classification and worker reading. The worker
+masks into a fixed scratch frame, preserving ring PCM; the ring slot remains
+reserved through the last partial socket write. Queue exhaustion fails the
+session rather than accepting gaps. Before completing stop, the worker drains
+currently readable input within a finite poll budget, deferring stop when that
+budget is exhausted. This prevents already-queued early results from crossing the
+stop boundary. A would-block read establishes the current observed boundary;
+later network arrivals cannot be globally ordered against local writes.
+Receive storage is bounded: upgrade headers
+1,024 bytes total/255 per line, assembled JSON 12,544 bytes, decoded transcript
+2,048 UTF-8 bytes. JSON storage is worker-owned outside its 6 KiB task stack.
+Explicit transcript length preserves embedded NUL in Serial output.
 
-The main task keeps polling after a logical timeout. It stops and joins the
-microphone immediately on cancellation, but the ring remains borrowed until the
-worker acknowledges socket close and its final read. The SDK disables SO_LINGER;
-close can wait beyond the interaction deadline, and an exceptional close failure
-keeps the worker and ring occupied while cleanup retries. A new distinct tap is
-required after cleanup. Request IDs discard stale results; a late cancellation
-cannot print a second diagnostic or affect the next session. Explicit UTF-8 byte
-lengths preserve embedded NUL in Serial output.
+The main task stops and joins the microphone on cancellation. A pending request
+exists independently of a ring borrow, including preparation failures. Admission
+remains busy until the worker has closed its socket and acknowledged its final
+read. SDK close and M5Unified driver cleanup can wait inside library calls;
+logical deadlines do not preempt those calls. Exceptional close failure retains
+ownership while cleanup retries. Request IDs suppress stale results after a
+logical timeout.
 
 ### Verification
 
-A successful build checks compilation and linking. The
-[streaming plan](docs/plan/stream-audio-while-speaking.md) records native transport
-checks and pending device measurements. The
-[CoreS3 confirmation](docs/plan/speech-silence-stop.md#cores3-validation-follow-up)
-records the user-reported device result. The
-[transcription checklist](docs/plan/tap-to-transcribe.md#t3-connect-tap-recording-to-transcript-results)
-covers detailed regression checks for microphone quality, failure recovery,
-sleep/wake and blinking, Wi-Fi resource use, and LAN operation with external
-internet disconnected.
+The [WebSocket plan](docs/plan/websocket-transcription.md) records transport
+checks and pending live upstream/device validation. A build checks compilation
+and linking only. On authorized CoreS3 hardware, check delayed readiness,
+tap-to-listening latency, first PCM before capture ends, normal/quiet taps,
+Wi-Fi recovery, stalls, overflow, repeated presses, sleep/wake and blink recovery.
+Measure ring high-water and free internal heap over repeated sessions.
 
 Run deterministic controller tests on the host (requires a C++ compiler):
 

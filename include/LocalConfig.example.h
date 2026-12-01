@@ -3,6 +3,7 @@
 // Copy to include/LocalConfig.h (ignored by Git), then enter local settings.
 #define ROBOT_WIFI_SSID "your-wifi-name"
 #define ROBOT_WIFI_PASSWORD "your-wifi-password"
-// HTTP only, numeric LAN IPv4, optional port/trailing slash, no path or query.
-// This is the computer running backend/server.mjs, not localhost on CoreS3.
-#define ROBOT_TRANSCRIPTION_BASE_URL "http://192.168.1.23:3000"
+// Plain WebSocket, numeric LAN IPv4, optional port (default 80), exact path.
+// This is the StackChan gateway computer, not localhost or backend/server.mjs.
+// Replaces the older ROBOT_TRANSCRIPTION_BASE_URL HTTP setting.
+#define ROBOT_TRANSCRIPTION_WS_URL "ws://192.168.1.23:3000/v1/voice"

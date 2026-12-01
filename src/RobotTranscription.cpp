@@ -13,6 +13,9 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include <lwip/sockets.h>
+#include <esp_system.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/sha1.h>
 
 #if __has_include("LocalConfig.h")
 #include "LocalConfig.h"
@@ -20,19 +23,19 @@
 
 namespace
 {
-#if defined(ROBOT_WIFI_SSID) && defined(ROBOT_WIFI_PASSWORD) && defined(ROBOT_TRANSCRIPTION_BASE_URL)
+#if defined(ROBOT_WIFI_SSID) && defined(ROBOT_WIFI_PASSWORD) && defined(ROBOT_TRANSCRIPTION_WS_URL)
   constexpr bool kHasConfiguration = true;
   constexpr char kSsid[] = ROBOT_WIFI_SSID;
   constexpr char kPassword[] = ROBOT_WIFI_PASSWORD;
-  constexpr char kBaseUrl[] = ROBOT_TRANSCRIPTION_BASE_URL;
+  constexpr char kWsUrl[] = ROBOT_TRANSCRIPTION_WS_URL;
 #else
   constexpr bool kHasConfiguration = false;
   constexpr char kSsid[] = "";
   constexpr char kPassword[] = "";
-  constexpr char kBaseUrl[] = "";
+  constexpr char kWsUrl[] = "";
 #endif
 
-  constexpr uint32_t kConnectTimeoutMs = 1000;
+  constexpr uint32_t kConnectTimeoutMs = 10000;
   constexpr uint32_t kIoIdleTimeoutMs = 5000;
   constexpr uint32_t kReconnectIntervalMs = 10000;
   constexpr uint32_t kWorkerStackBytes = 6144;
@@ -77,7 +80,7 @@ namespace
       }
     }
   };
-}
+} // namespace
 
 struct RobotTranscription::Runtime
 {
@@ -85,6 +88,7 @@ struct RobotTranscription::Runtime
   {
     RobotAudio* audio;
     uint32_t requestId;
+    uint32_t acceptedAt;
   };
 
   RobotTranscription* owner = nullptr;
@@ -99,10 +103,12 @@ struct RobotTranscription::Runtime
   uint8_t requestStorage[sizeof(Request)];
   uint8_t resultStorage[sizeof(uint8_t)];
   Result result;
+  char message[TranscriptionProtocol::kMaxVoiceMessageBytes];
+  TranscriptionUpload::Session session;
 
   void run();
   void perform(const Request& request);
-  Error exchange(const Request& request, TranscriptionProtocol::ResponseParser& parser);
+  Error exchange(const Request& request, TranscriptionProtocol::VoiceMessageParser& parser);
 };
 
 RobotTranscription::Error RobotTranscription::begin()
@@ -119,7 +125,7 @@ RobotTranscription::Error RobotTranscription::begin()
 
   TranscriptionProtocol::Endpoint endpoint;
   if (sizeof(kSsid) <= 1 || sizeof(kSsid) > 33 || sizeof(kPassword) > 64
-      || !TranscriptionProtocol::parseBaseUrl(kBaseUrl, endpoint))
+      || !TranscriptionProtocol::parseWebSocketUrl(kWsUrl, endpoint))
   {
     return initializationError = Error::INVALID_CONFIGURATION;
   }
@@ -133,13 +139,14 @@ RobotTranscription::Error RobotTranscription::begin()
   }
   storage.owner = this;
   storage.endpoint = endpoint;
-  storage.requests = xQueueCreateStatic(1, sizeof(Runtime::Request),
-      storage.requestStorage, &storage.requestQueue);
-  storage.results = xQueueCreateStatic(1, sizeof(uint8_t),
-      storage.resultStorage, &storage.resultQueue);
+  storage.requests = xQueueCreateStatic(
+      1, sizeof(Runtime::Request), storage.requestStorage, &storage.requestQueue);
+  storage.results =
+      xQueueCreateStatic(1, sizeof(uint8_t), storage.resultStorage, &storage.resultQueue);
   if (!storage.requests || !storage.results
       || xTaskCreate(workerEntry, "transcription", kWorkerStackBytes, &storage,
-          tskIDLE_PRIORITY + 1, &storage.worker) != pdPASS)
+             tskIDLE_PRIORITY + 1, &storage.worker)
+             != pdPASS)
   {
     return initializationError = Error::WORKER_UNAVAILABLE;
   }
@@ -156,16 +163,19 @@ RobotTranscription::Readiness RobotTranscription::readiness() const
   }
   switch (initializationError)
   {
-    case Error::NOT_CONFIGURED: return Readiness::UNCONFIGURED;
-    case Error::INVALID_CONFIGURATION: return Readiness::INVALID_CONFIGURATION;
+    case Error::NOT_CONFIGURED:
+      return Readiness::UNCONFIGURED;
+    case Error::INVALID_CONFIGURATION:
+      return Readiness::INVALID_CONFIGURATION;
     case Error::NONE:
-      return runtime && runtime->wifiReady.load()
-          ? Readiness::READY : Readiness::CONNECTING;
-    default: return Readiness::WORKER_UNAVAILABLE;
+      return runtime && runtime->wifiReady.load() ? Readiness::READY : Readiness::CONNECTING;
+    default:
+      return Readiness::WORKER_UNAVAILABLE;
   }
 }
 
-RobotTranscription::Error RobotTranscription::startStream(RobotAudio& audio, uint32_t requestId)
+RobotTranscription::Error RobotTranscription::startSession(
+    RobotAudio& audio, uint32_t requestId, uint32_t acceptedAt)
 {
   if (initializationError != Error::NONE)
   {
@@ -179,41 +189,70 @@ RobotTranscription::Error RobotTranscription::startStream(RobotAudio& audio, uin
   {
     return Error::WIFI_DISCONNECTED;
   }
-  if (!audio.borrowStream())
+  runtime->session.ready.store(false, std::memory_order_relaxed);
+  runtime->session.attached.store(false, std::memory_order_relaxed);
+  runtime->session.cancelled.store(false, std::memory_order_relaxed);
+  runtime->earlyError.store(Error::NONE, std::memory_order_release);
+  const Runtime::Request request{&audio, requestId, acceptedAt};
+  if (xQueueSend(runtime->requests, &request, 0) != pdTRUE)
+  {
+    return Error::BUSY;
+  }
+  requestedAudio = &audio;
+  pending = true;
+  return Error::NONE;
+}
+
+bool RobotTranscription::captureReady() const
+{
+  return pending && !borrowed && runtime->session.ready.load(std::memory_order_acquire)
+         && activeError() == Error::NONE;
+}
+
+RobotTranscription::Error RobotTranscription::attachStream()
+{
+  if (!captureReady())
+  {
+    return Error::BUSY;
+  }
+  if (!requestedAudio->borrowStream())
   {
     return Error::INVALID_CLIP;
   }
-  runtime->earlyError.store(Error::NONE, std::memory_order_release);
-  const Runtime::Request request{&audio, requestId};
-  if (xQueueSend(runtime->requests, &request, 0) != pdTRUE)
-  {
-    audio.releaseStream();
-    return Error::BUSY;
-  }
-  borrowedAudio = &audio;
+  borrowed = true;
+  runtime->session.attached.store(true, std::memory_order_release);
   return Error::NONE;
+}
+
+void RobotTranscription::cancel()
+{
+  if (pending)
+  {
+    runtime->session.cancelled.store(true, std::memory_order_release);
+  }
 }
 
 RobotTranscription::Error RobotTranscription::activeError() const
 {
-  return borrowedAudio ? runtime->earlyError.load(std::memory_order_acquire) : Error::NONE;
+  return pending ? runtime->earlyError.load(std::memory_order_acquire) : Error::NONE;
 }
 
 bool RobotTranscription::poll(Result& result)
 {
   uint8_t acknowledged;
-  if (!hasPendingRequest()
-      || xQueueReceive(runtime->results, &acknowledged, 0) != pdTRUE)
+  if (!pending || xQueueReceive(runtime->results, &acknowledged, 0) != pdTRUE)
   {
     return false;
   }
-
-  // The worker publishes only after exchange() has closed its socket. Queue
-  // synchronization also publishes the result bytes; it never touches them
-  // again until a subsequent request, submitted after this copy/release.
+  // Publication occurs after close and the worker's final ring access.
   result = runtime->result;
-  borrowedAudio->releaseStream();
-  borrowedAudio = nullptr;
+  if (borrowed)
+  {
+    requestedAudio->releaseStream();
+  }
+  borrowed = false;
+  requestedAudio = nullptr;
+  pending = false;
   return true;
 }
 
@@ -258,7 +297,7 @@ void RobotTranscription::Runtime::perform(const Request& request)
 {
   result = Result{};
   result.requestId = request.requestId;
-  TranscriptionProtocol::ResponseParser parser(result.text);
+  TranscriptionProtocol::VoiceMessageParser parser(message, result.text);
   if (WiFi.status() != WL_CONNECTED)
   {
     wifiReady.store(false);
@@ -269,7 +308,6 @@ void RobotTranscription::Runtime::perform(const Request& request)
   {
     result.error = exchange(request, parser);
   }
-  result.httpStatus = parser.httpStatus();
   result.textLength = result.error == Error::NONE ? parser.textLength() : 0;
   if (result.error != Error::NONE)
   {
@@ -278,7 +316,7 @@ void RobotTranscription::Runtime::perform(const Request& request)
 }
 
 RobotTranscription::Error RobotTranscription::Runtime::exchange(
-    const Request& request, TranscriptionProtocol::ResponseParser& parser)
+    const Request& request, TranscriptionProtocol::VoiceMessageParser& parser)
 {
   const auto report = [this](Error error)
   {
@@ -310,11 +348,12 @@ RobotTranscription::Error RobotTranscription::Runtime::exchange(
   address.sin_family = AF_INET;
   address.sin_port = htons(endpoint.port);
   const auto* ip = endpoint.address;
-  address.sin_addr.s_addr = htonl((static_cast<uint32_t>(ip[0]) << 24)
-      | (static_cast<uint32_t>(ip[1]) << 16) | (static_cast<uint32_t>(ip[2]) << 8) | ip[3]);
-  const uint32_t connectStartedAt = millis();
-  const int connected = ::connect(socket.fd,
-      reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+  address.sin_addr.s_addr =
+      htonl((static_cast<uint32_t>(ip[0]) << 24) | (static_cast<uint32_t>(ip[1]) << 16)
+            | (static_cast<uint32_t>(ip[2]) << 8) | ip[3]);
+  const uint32_t connectStartedAt = request.acceptedAt;
+  const int connected =
+      ::connect(socket.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
   if (connected < 0 && errno != EINPROGRESS)
   {
     return report(Error::CONNECT_FAILED);
@@ -322,7 +361,7 @@ RobotTranscription::Error RobotTranscription::Runtime::exchange(
   while (connected < 0)
   {
     const uint32_t now = millis();
-    if (request.audio->streamStatus() == RobotAudio::StreamStatus::CANCELLED)
+    if (session.cancelled.load(std::memory_order_acquire))
     {
       return Error::CANCELLED;
     }
@@ -358,6 +397,10 @@ RobotTranscription::Error RobotTranscription::Runtime::exchange(
     {
     }
     int fd;
+    uint32_t randomMask() override
+    {
+      return esp_random();
+    }
     int write(const uint8_t* bytes, size_t count) override
     {
       const int sent = ::send(fd, bytes, count, MSG_DONTWAIT);
@@ -369,7 +412,31 @@ RobotTranscription::Error RobotTranscription::Runtime::exchange(
       return received >= 0 ? received : (wouldBlock() ? -1 : -2);
     }
   } io(socket.fd);
-  TranscriptionUpload upload(*request.audio, endpoint, parser, millis());
+  // Fresh 128-bit nonce; expected accept is SHA1(key + RFC6455 GUID).
+  uint8_t nonce[16];
+  for (size_t i = 0; i < sizeof(nonce); i += 4)
+  {
+    const uint32_t random = esp_random();
+    std::memcpy(nonce + i, &random, 4);
+  }
+  unsigned char key[25] = {};
+  size_t encoded = 0;
+  if (mbedtls_base64_encode(key, sizeof(key), &encoded, nonce, sizeof(nonce)) != 0)
+  {
+    return report(Error::IO_FAILED);
+  }
+  char challenge[61];
+  std::snprintf(challenge, sizeof(challenge), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+  unsigned char digest[20];
+  unsigned char expected[29] = {};
+  if (mbedtls_sha1(reinterpret_cast<const unsigned char*>(challenge), 60, digest) != 0
+      || mbedtls_base64_encode(expected, sizeof(expected), &encoded, digest, sizeof(digest)) != 0)
+  {
+    return report(Error::IO_FAILED);
+  }
+  TranscriptionUpload upload(*request.audio, endpoint, parser, session,
+      reinterpret_cast<const char*>(key), reinterpret_cast<const char*>(expected),
+      request.acceptedAt);
   while (!upload.done())
   {
     upload.update(millis(), io);
@@ -385,21 +452,36 @@ const char* RobotTranscription::errorMessage(Error error)
 {
   switch (error)
   {
-    case Error::NONE: return "none";
-    case Error::CANCELLED: return "stream cancelled";
-    case Error::NOT_CONFIGURED: return "transcription is unconfigured (include/LocalConfig.h)";
-    case Error::INVALID_CONFIGURATION: return "invalid Wi-Fi or numeric IPv4 HTTP base URL";
-    case Error::WORKER_UNAVAILABLE: return "transcription worker could not start";
-    case Error::WIFI_DISCONNECTED: return "Wi-Fi is disconnected; retry after connection";
-    case Error::BUSY: return "previous transcription has not released its stream";
-    case Error::INVALID_CLIP: return "no active recording stream to transcribe";
-    case Error::CONNECT_FAILED: return "could not connect to transcription backend";
-    case Error::IO_FAILED: return "transcription socket I/O failed";
-    case Error::TIMED_OUT: return "transcription transport timed out";
-    case Error::HTTP_REJECTED: return "transcription backend rejected request";
-    case Error::MALFORMED_RESPONSE: return "invalid transcription response framing or media";
-    case Error::RESPONSE_TOO_LARGE: return "transcription response exceeded storage limit";
-    case Error::INVALID_UTF8: return "transcription response is not valid UTF-8";
+    case Error::NONE:
+      return "none";
+    case Error::CANCELLED:
+      return "stream cancelled";
+    case Error::NOT_CONFIGURED:
+      return "transcription is unconfigured (include/LocalConfig.h)";
+    case Error::INVALID_CONFIGURATION:
+      return "invalid Wi-Fi or numeric IPv4 WebSocket URL";
+    case Error::WORKER_UNAVAILABLE:
+      return "transcription worker could not start";
+    case Error::WIFI_DISCONNECTED:
+      return "Wi-Fi is disconnected; retry after connection";
+    case Error::BUSY:
+      return "previous transcription has not finished cleanup";
+    case Error::INVALID_CLIP:
+      return "no active recording stream to transcribe";
+    case Error::CONNECT_FAILED:
+      return "could not connect to voice gateway";
+    case Error::IO_FAILED:
+      return "transcription socket I/O failed";
+    case Error::TIMED_OUT:
+      return "transcription transport timed out";
+    case Error::GATEWAY_REJECTED:
+      return "voice gateway rejected session";
+    case Error::MALFORMED_RESPONSE:
+      return "invalid transcription response framing or media";
+    case Error::RESPONSE_TOO_LARGE:
+      return "transcription response exceeded storage limit";
+    case Error::INVALID_UTF8:
+      return "transcription response is not valid UTF-8";
   }
   return "unknown transcription error";
 }

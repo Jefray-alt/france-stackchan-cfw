@@ -41,12 +41,14 @@ public:
     uint32_t lastCompletedFrameAt = 0;
     bool transcriptionReady = true;
     bool requestPending = false;
+    bool sessionReady = false;
     ResultStatus resultStatus = ResultStatus::NONE;
     uint32_t resultRequestId = 0;
   };
 
   struct Actions
   {
+    bool startSession = false;
     bool startRecording = false;
     bool captureFinished = false;
     Completion completion = Completion::NONE;
@@ -55,6 +57,9 @@ public:
   void begin(uint32_t now = 0);
   RobotState getState() const { return state; }
   bool update(bool wasPressed, uint32_t now, const Inputs& inputs);
+  // Main acknowledges successful microphone startup and stream attachment.
+  // Until this point the ready-triggered startRecording action keeps IDLE.
+  bool captureAttached(uint32_t now);
   const Actions& actions() const { return requestedActions; }
   Failure failure() const { return currentFailure; }
   bool didFail() const { return currentFailure != Failure::NONE; }
@@ -63,6 +68,9 @@ public:
 private:
   RobotState state = RobotState::IDLE;
   uint32_t lastStateChange = 0;
+  bool preparing = false;
+  bool startingCapture = false;
+  uint32_t preparationStartedAt = 0;
   uint32_t activeRequestId = 0;
   uint32_t lastCaptureProgressAt = 0;
   uint32_t lastCompletedFrames = 0;

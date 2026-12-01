@@ -22,10 +22,15 @@ struct FakeMic
   bool failRecord = false;
   unsigned endCalls = 0;
   std::function<void()> onEnd;
+  std::function<void()> onBegin;
 
   Config config() const { return {}; }
   void config(Config) {}
-  bool begin() { return running = !failBegin; }
+  bool begin()
+  {
+    if (onBegin) onBegin();
+    return running = !failBegin;
+  }
   bool isRunning() const { return running; }
   size_t isRecording() const { return queued.size(); }
   void setBufferReleaseCallback(void* args, void (*func)(void*, void*, size_t))
@@ -83,8 +88,25 @@ struct FakeSpeaker
   void end() { running = playing = false; }
 };
 
+struct FakeTouch
+{
+  bool pressed = false;
+  struct Detail
+  {
+    bool pressed;
+    bool wasPressed() const { return pressed; }
+  };
+  Detail getDetail()
+  {
+    const Detail detail{pressed};
+    pressed = false;
+    return detail;
+  }
+};
+
 struct FakeM5
 {
+  FakeTouch Touch;
   FakeMic Mic;
   FakeSpeaker Speaker;
 };

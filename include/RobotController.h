@@ -19,7 +19,6 @@ private:
   FaceRenderer face;
 
   void applyDecision(bool stateChanged,
-      RobotTranscription::Error error = RobotTranscription::Error::NONE,
-      uint16_t httpStatus = 0);
+      RobotTranscription::Error error = RobotTranscription::Error::NONE);
   void notifyStateChange();
 };
