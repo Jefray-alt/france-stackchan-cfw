@@ -83,18 +83,9 @@ namespace
     }
     return true;
   }
-}
 
-namespace TranscriptionProtocol
-{
-  bool parseBaseUrl(const char* url, Endpoint& endpoint)
+  bool parseAddress(const char*& cursor, TranscriptionProtocol::Endpoint& parsed)
   {
-    if (!url || std::strncmp(url, "http://", 7) != 0)
-    {
-      return false;
-    }
-    const char* cursor = url + 7;
-    Endpoint parsed;
     for (unsigned octet = 0; octet < 4; ++octet)
     {
       unsigned value = 0;
@@ -135,6 +126,467 @@ namespace TranscriptionProtocol
         return false;
       }
       parsed.port = port;
+    }
+    return true;
+  }
+
+  // Validates every JSON value, including ignored metadata, without allocating.
+  // Only root type/text fields affect the event; duplicate fields are ambiguous.
+  class VoiceJsonReader
+  {
+  public:
+    VoiceJsonReader(const char* bytes, size_t count) : bytes(bytes), count(count)
+    {
+    }
+
+    TranscriptionProtocol::VoiceStatus parse(char* text, size_t& textBytes)
+    {
+      using TranscriptionProtocol::VoiceStatus;
+      whitespace();
+      if (!object(1, true))
+      {
+        return VoiceStatus::MALFORMED;
+      }
+      whitespace();
+      if (offset != count || !haveType)
+      {
+        return VoiceStatus::MALFORMED;
+      }
+      if (typeBytes == 11 && std::memcmp(type, "audio.ready", 11) == 0)
+      {
+        return VoiceStatus::READY;
+      }
+      if (typeBytes == 5 && std::memcmp(type, "error", 5) == 0)
+      {
+        return VoiceStatus::GATEWAY_ERROR;
+      }
+      if (typeBytes != 10 || std::memcmp(type, "transcript", 10) != 0)
+      {
+        return VoiceStatus::IGNORED;
+      }
+      if (!haveText || !textIsString)
+      {
+        return VoiceStatus::MALFORMED;
+      }
+      // Type may follow text. Decode only after the whole message is validated.
+      offset = textOffset;
+      if (!string(text, TranscriptionProtocol::kMaxTranscriptBytes, textBytes))
+      {
+        textBytes = 0;
+        text[0] = '\0';
+        return VoiceStatus::TOO_LARGE;
+      }
+      text[textBytes] = '\0';
+      return VoiceStatus::TRANSCRIPT;
+    }
+
+  private:
+    const char* bytes;
+    size_t count;
+    size_t offset = 0;
+    char type[11] = {};
+    size_t typeBytes = 0;
+    size_t textOffset = 0;
+    bool haveType = false;
+    bool haveText = false;
+    bool textIsString = false;
+
+    void whitespace()
+    {
+      while (offset < count && (bytes[offset] == ' ' || bytes[offset] == '\t'
+          || bytes[offset] == '\r' || bytes[offset] == '\n'))
+      {
+        ++offset;
+      }
+    }
+
+    bool take(char expected)
+    {
+      if (offset == count || bytes[offset] != expected)
+      {
+        return false;
+      }
+      ++offset;
+      return true;
+    }
+
+    bool hexCode(uint32_t& code)
+    {
+      code = 0;
+      for (unsigned digit = 0; digit < 4; ++digit)
+      {
+        if (offset == count)
+        {
+          return false;
+        }
+        const char value = lower(bytes[offset++]);
+        if (value >= '0' && value <= '9')
+        {
+          code = (code << 4) | (value - '0');
+        }
+        else if (value >= 'a' && value <= 'f')
+        {
+          code = (code << 4) | (value - 'a' + 10);
+        }
+        else
+        {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    bool string(char* output, size_t capacity, size_t& decoded, bool prefixOnly = false)
+    {
+      decoded = 0;
+      if (!take('"'))
+      {
+        return false;
+      }
+      while (offset < count)
+      {
+        uint8_t value = static_cast<uint8_t>(bytes[offset++]);
+        if (value == '"')
+        {
+          return true;
+        }
+        if (value < 0x20)
+        {
+          return false;
+        }
+        char encoded[4] = {static_cast<char>(value)};
+        unsigned encodedBytes = 1;
+        if (value == '\\')
+        {
+          if (offset == count)
+          {
+            return false;
+          }
+          value = bytes[offset++];
+          switch (value)
+          {
+            case '"': case '\\': case '/': encoded[0] = value; break;
+            case 'b': encoded[0] = '\b'; break;
+            case 'f': encoded[0] = '\f'; break;
+            case 'n': encoded[0] = '\n'; break;
+            case 'r': encoded[0] = '\r'; break;
+            case 't': encoded[0] = '\t'; break;
+            case 'u':
+            {
+              uint32_t code;
+              if (!hexCode(code))
+              {
+                return false;
+              }
+              if (code >= 0xd800 && code <= 0xdbff)
+              {
+                uint32_t low;
+                if (!take('\\') || !take('u') || !hexCode(low)
+                    || low < 0xdc00 || low > 0xdfff)
+                {
+                  return false;
+                }
+                code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+              }
+              else if (code >= 0xdc00 && code <= 0xdfff)
+              {
+                return false;
+              }
+              if (code < 0x80)
+              {
+                encoded[0] = code;
+              }
+              else if (code < 0x800)
+              {
+                encodedBytes = 2;
+                encoded[0] = 0xc0 | (code >> 6);
+                encoded[1] = 0x80 | (code & 0x3f);
+              }
+              else if (code < 0x10000)
+              {
+                encodedBytes = 3;
+                encoded[0] = 0xe0 | (code >> 12);
+                encoded[1] = 0x80 | ((code >> 6) & 0x3f);
+                encoded[2] = 0x80 | (code & 0x3f);
+              }
+              else
+              {
+                encodedBytes = 4;
+                encoded[0] = 0xf0 | (code >> 18);
+                encoded[1] = 0x80 | ((code >> 12) & 0x3f);
+                encoded[2] = 0x80 | ((code >> 6) & 0x3f);
+                encoded[3] = 0x80 | (code & 0x3f);
+              }
+              break;
+            }
+            default: return false;
+          }
+        }
+        for (unsigned index = 0; index < encodedBytes; ++index)
+        {
+          if (output)
+          {
+            if (decoded < capacity)
+            {
+              output[decoded] = encoded[index];
+            }
+            else if (!prefixOnly)
+            {
+              return false;
+            }
+          }
+          ++decoded;
+        }
+      }
+      return false;
+    }
+
+    bool object(unsigned depth, bool root = false)
+    {
+      if (depth > TranscriptionProtocol::kMaxVoiceJsonDepth || !take('{'))
+      {
+        return false;
+      }
+      whitespace();
+      if (take('}'))
+      {
+        return true;
+      }
+      do
+      {
+        whitespace();
+        char key[4] = {};
+        size_t keyBytes;
+        if (!string(key, sizeof(key), keyBytes, true))
+        {
+          return false;
+        }
+        whitespace();
+        if (!take(':'))
+        {
+          return false;
+        }
+        whitespace();
+        if (root && keyBytes == 4 && std::memcmp(key, "type", 4) == 0)
+        {
+          if (haveType || !string(type, sizeof(type), typeBytes, true))
+          {
+            return false;
+          }
+          haveType = true;
+        }
+        else if (root && keyBytes == 4 && std::memcmp(key, "text", 4) == 0)
+        {
+          if (haveText)
+          {
+            return false;
+          }
+          haveText = true;
+          textOffset = offset;
+          textIsString = offset < count && bytes[offset] == '"';
+          if (!value(depth))
+          {
+            return false;
+          }
+        }
+        else if (!value(depth))
+        {
+          return false;
+        }
+        whitespace();
+        if (take('}'))
+        {
+          return true;
+        }
+      } while (take(','));
+      return false;
+    }
+
+    bool array(unsigned depth)
+    {
+      if (depth > TranscriptionProtocol::kMaxVoiceJsonDepth || !take('['))
+      {
+        return false;
+      }
+      whitespace();
+      if (take(']'))
+      {
+        return true;
+      }
+      do
+      {
+        whitespace();
+        if (!value(depth))
+        {
+          return false;
+        }
+        whitespace();
+        if (take(']'))
+        {
+          return true;
+        }
+      } while (take(','));
+      return false;
+    }
+
+    bool digit() const
+    {
+      return offset < count && bytes[offset] >= '0' && bytes[offset] <= '9';
+    }
+
+    bool number()
+    {
+      take('-');
+      if (!take('0'))
+      {
+        if (!digit() || bytes[offset] == '0')
+        {
+          return false;
+        }
+        while (digit())
+        {
+          ++offset;
+        }
+      }
+      if (take('.'))
+      {
+        if (!digit())
+        {
+          return false;
+        }
+        while (digit())
+        {
+          ++offset;
+        }
+      }
+      if (take('e') || take('E'))
+      {
+        if (!take('+'))
+        {
+          take('-');
+        }
+        if (!digit())
+        {
+          return false;
+        }
+        while (digit())
+        {
+          ++offset;
+        }
+      }
+      return true;
+    }
+
+    bool value(unsigned depth)
+    {
+      if (offset == count)
+      {
+        return false;
+      }
+      switch (bytes[offset])
+      {
+        case '{': return object(depth + 1);
+        case '[': return array(depth + 1);
+        case '"':
+        {
+          size_t ignored;
+          return string(nullptr, 0, ignored);
+        }
+        case 't': case 'f': case 'n':
+        {
+          const char* literal = bytes[offset] == 't' ? "true"
+              : bytes[offset] == 'f' ? "false" : "null";
+          const size_t length = std::strlen(literal);
+          if (count - offset < length || std::memcmp(bytes + offset, literal, length) != 0)
+          {
+            return false;
+          }
+          offset += length;
+          return true;
+        }
+        default: return number();
+      }
+    }
+  };
+}
+
+namespace TranscriptionProtocol
+{
+  bool parseWebSocketUrl(const char* url, Endpoint& endpoint)
+  {
+    if (!url || std::strncmp(url, "ws://", 5) != 0)
+    {
+      return false;
+    }
+    const char* cursor = url + 5;
+    Endpoint parsed;
+    if (!parseAddress(cursor, parsed) || std::strcmp(cursor, kVoicePath) != 0)
+    {
+      return false;
+    }
+    endpoint = parsed;
+    return true;
+  }
+
+  VoiceMessageParser::VoiceMessageParser(char* message, char* text)
+      : message(message), text(text)
+  {
+    reset();
+  }
+
+  void VoiceMessageParser::reset()
+  {
+    messageBytes = 0;
+    textBytes = 0;
+    text[0] = '\0';
+    currentStatus = VoiceStatus::READING;
+  }
+
+  VoiceStatus VoiceMessageParser::feed(const uint8_t* bytes, size_t count, bool finalFragment)
+  {
+    if (currentStatus != VoiceStatus::READING)
+    {
+      return currentStatus;
+    }
+    if (count > kMaxVoiceMessageBytes - messageBytes)
+    {
+      return currentStatus = VoiceStatus::TOO_LARGE;
+    }
+    if (count && !bytes)
+    {
+      return currentStatus = VoiceStatus::MALFORMED;
+    }
+    if (count)
+    {
+      std::memcpy(message + messageBytes, bytes, count);
+      messageBytes += count;
+    }
+    if (finalFragment)
+    {
+      if (!validUtf8(message, messageBytes))
+      {
+        currentStatus = VoiceStatus::INVALID_UTF8;
+      }
+      else
+      {
+        VoiceJsonReader reader(message, messageBytes);
+        currentStatus = reader.parse(text, textBytes);
+      }
+    }
+    return currentStatus;
+  }
+
+  bool parseBaseUrl(const char* url, Endpoint& endpoint)
+  {
+    if (!url || std::strncmp(url, "http://", 7) != 0)
+    {
+      return false;
+    }
+    const char* cursor = url + 7;
+    Endpoint parsed;
+    if (!parseAddress(cursor, parsed))
+    {
+      return false;
     }
     if (*cursor == '/')
     {

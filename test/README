@@ -61,11 +61,26 @@ bypass the exact 25-second first-response or five-second response-idle expiry;
 24999/4999 ms controls still succeed, including unsigned rollover. Repeated
 starts reuse the ring.
 
-The seven test_transcription cases exercise the bounded parser: numeric IPv4
+The seven HTTP test_transcription cases exercise the bounded parser: numeric IPv4
 URLs, fragmented multilingual UTF-8, empty/max-size results and embedded NUL,
 HTTP rejection/redirects, incomplete bodies, malformed/ambiguous framing,
 media/encoding rejection, fixed header/line/body limits, canary-protected output,
 and invalid/overlong/surrogate/out-of-range UTF-8.
+
+Nine additional voice-protocol cases preserve that HTTP coverage while testing
+the WebSocket migration codec. They cover numeric ws:// endpoints with the exact
+/v1/voice path, default/explicit ports, rejected TLS/credentials/query/fragment,
+the exact audio.stop JSON, ready/error/ignored events, all JSON escapes,
+multilingual UTF-8 and surrogate pairs, embedded NUL with explicit decoded
+length, empty and maximum-size transcripts, every fragment split size, deferred
+final-fragment parsing, reset and latched status. Canary-protected buffers check
+the 2,048-byte decoded limit and the independent 12,544-byte aggregate JSON
+limit, including a full transcript encoded as \uXXXX. The codec rejects malformed
+JSON and UTF-8 anywhere in the message, unpaired/invalid surrogates, duplicate
+root type/text fields and container nesting deeper than 16. Valid unknown events
+are ignored only after their whole JSON payload has been validated. The caller
+owns message/text storage, so the worker can keep both off its small task stack.
+These codec tests do not exercise WebSocket wire framing or socket operations.
 
 Firmware compile check (also no upload):
 
