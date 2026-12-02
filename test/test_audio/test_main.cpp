@@ -12,11 +12,18 @@ public:
     return audio.borrowCompletedClip(clip);
   }
   static void release(RobotAudio& audio) { audio.releaseCompletedClip(); }
+  static bool borrowStream(RobotAudio& audio) { return audio.borrowStream(); }
+  static void releaseStream(RobotAudio& audio) { audio.releaseStream(); }
+  static void drainStream(RobotAudio& audio)
+  {
+    while (audio.streamFrame()) audio.releaseStreamFrame();
+  }
 };
 
 void setUp()
 {
   M5 = FakeM5{};
+  fakeMillis() = 0;
   fakeHeap() = FakeHeap{};
 }
 void tearDown() {}
@@ -247,6 +254,421 @@ void test_allocation_and_driver_failures_release_ownership_for_retry()
   TEST_ASSERT_EQUAL_UINT(2, fakeHeap().allocations); // Failed allocation + one reusable buffer.
 }
 
+// A worker writes only complete little-endian samples. The transport owns any
+// odd byte until the following socket read supplies its partner.
+size_t writePcm(RobotAudio& audio, const std::vector<int16_t>& pcm)
+{
+  return audio.writePlaybackPcm(reinterpret_cast<const uint8_t*>(pcm.data()),
+      pcm.size() * sizeof(int16_t));
+}
+
+void tick(RobotAudio& audio, uint32_t now)
+{
+  fakeMillis() = now;
+  audio.update(now);
+}
+
+void test_reply_prebuffer_short_reply_and_maximum_volume_each_turn()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(65536, audio.playbackWritableBytes());
+  TEST_ASSERT_EQUAL_UINT(65536, fakeHeap().bytes);
+  TEST_ASSERT_EQUAL_UINT(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, fakeHeap().capabilities);
+  TEST_ASSERT_EQUAL_UINT(9598, writePcm(audio, std::vector<int16_t>(4799, -123)));
+  tick(audio, 10);
+  TEST_ASSERT_TRUE(M5.Speaker.queued.empty());
+  TEST_ASSERT_EQUAL_UINT(2, writePcm(audio, std::vector<int16_t>(1, 321)));
+  tick(audio, 11);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  TEST_ASSERT_EQUAL_UINT(2, M5.Speaker.queued.size());
+  TEST_ASSERT_EQUAL_UINT(16000, M5.Speaker.config().sample_rate);
+  for (const auto& request : M5.Speaker.queued)
+  {
+    TEST_ASSERT_EQUAL_UINT(24000, request.rate);
+    TEST_ASSERT_FALSE(request.stereo);
+    TEST_ASSERT_EQUAL_UINT(1, request.repeat);
+    TEST_ASSERT_EQUAL_UINT(0, request.channel);
+    TEST_ASSERT_EQUAL_UINT(255, request.masterVolume);
+    TEST_ASSERT_EQUAL_UINT(255, request.channelVolume);
+  }
+  audio.stop();
+  TEST_ASSERT_TRUE(audio.playbackCancelled());
+  TEST_ASSERT_FALSE(audio.prepareQueuedPlayback());
+  audio.releasePlaybackProducer();
+
+  M5.Speaker.masterVolume = M5.Speaker.channelVolume = 1;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(14, writePcm(audio, std::vector<int16_t>(7, -321)));
+  tick(audio, 100);
+  TEST_ASSERT_TRUE(M5.Speaker.queued.empty());
+  TEST_ASSERT_TRUE(audio.finishQueuedPlayback());
+  tick(audio, 101);
+  TEST_ASSERT_EQUAL_UINT(1, M5.Speaker.queued.size());
+  TEST_ASSERT_EQUAL_UINT(7, M5.Speaker.queued.front().count);
+  TEST_ASSERT_EQUAL_UINT(255, M5.Speaker.queued.front().masterVolume);
+  TEST_ASSERT_EQUAL_UINT(255, M5.Speaker.queued.front().channelVolume);
+  TEST_ASSERT_EQUAL_UINT(1, fakeHeap().allocations);
+  audio.releasePlaybackProducer();
+}
+
+void test_reply_backpressure_waits_for_pointer_release_and_final_dma_tail()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  std::vector<int16_t> input(32768);
+  for (size_t i = 0; i < input.size(); ++i) input[i] = i - 16000;
+  TEST_ASSERT_EQUAL_UINT(65536, writePcm(audio, input));
+  TEST_ASSERT_EQUAL_UINT(0, audio.playbackWritableBytes());
+  tick(audio, 0);
+  const auto first = M5.Speaker.release(false);
+  const auto second = M5.Speaker.release(false);
+  TEST_ASSERT_EQUAL_UINT(0, audio.playbackWritableBytes());
+  tick(audio, 1); // Queue emptiness cannot release borrowed ring storage.
+  TEST_ASSERT_TRUE(M5.Speaker.queued.empty());
+  M5.Speaker.callback(M5.Speaker.context, second.data, second.channel);
+  tick(audio, 2); // Out-of-order callback cannot release the first block.
+  TEST_ASSERT_EQUAL_UINT(0, audio.playbackWritableBytes());
+  M5.Speaker.callback(M5.Speaker.context, first.data, first.channel);
+  tick(audio, 3);
+  TEST_ASSERT_EQUAL_UINT((first.count + second.count) * 2, audio.playbackWritableBytes());
+  TEST_ASSERT_TRUE(audio.finishQueuedPlayback());
+  uint32_t now = 4;
+  while (!M5.Speaker.queued.empty())
+  {
+    M5.Speaker.release();
+    tick(audio, now++);
+  }
+  TEST_ASSERT_EQUAL_UINT(input.size(), M5.Speaker.consumed.size());
+  TEST_ASSERT_EQUAL_INT16_ARRAY(input.data(), M5.Speaker.consumed.data(), input.size());
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  TEST_ASSERT_TRUE(M5.Speaker.running);
+  // Preserve the 16 kHz mixer: the conservative 2304-sample DMA tail is 144 ms.
+  tick(audio, now + 142);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  tick(audio, now + 143);
+  assertStatus(audio, RobotAudio::Status::COMPLETE);
+  TEST_ASSERT_FALSE(M5.Speaker.running);
+  TEST_ASSERT_NULL(M5.Speaker.callback);
+  TEST_ASSERT_FALSE(audio.startRecording()); // Worker acknowledgment is required.
+  audio.releasePlaybackProducer();
+  TEST_ASSERT_TRUE(audio.startRecording());
+}
+
+void test_reply_underrun_rebuffers_and_finished_tail_resumes_in_order()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(9600, writePcm(audio, std::vector<int16_t>(4800, 11)));
+  tick(audio, 0);
+  for (unsigned i = 0; i < 4; ++i)
+  {
+    M5.Speaker.release();
+    tick(audio, i + 1);
+  }
+  TEST_ASSERT_TRUE(M5.Speaker.queued.empty());
+  TEST_ASSERT_EQUAL_UINT(1000, writePcm(audio, std::vector<int16_t>(500, 22)));
+  tick(audio, 100);
+  TEST_ASSERT_TRUE(M5.Speaker.queued.empty());
+  TEST_ASSERT_EQUAL_UINT(7190, writePcm(audio, std::vector<int16_t>(3595, 33)));
+  tick(audio, 101); // 4799 samples still falls short of a new 200 ms buffer.
+  TEST_ASSERT_TRUE(M5.Speaker.queued.empty());
+  TEST_ASSERT_EQUAL_UINT(2, writePcm(audio, std::vector<int16_t>(1, 33)));
+  tick(audio, 102);
+  TEST_ASSERT_EQUAL_UINT(2, M5.Speaker.queued.size()); // Resume before finish.
+  for (unsigned i = 0; i < 4; ++i)
+  {
+    M5.Speaker.release();
+    tick(audio, 103 + i);
+  }
+  TEST_ASSERT_TRUE(M5.Speaker.queued.empty());
+  TEST_ASSERT_TRUE(audio.finishQueuedPlayback());
+  tick(audio, 107); // Finished tail need not reach the rebuffer threshold.
+  TEST_ASSERT_EQUAL_UINT(1, M5.Speaker.queued.size());
+  M5.Speaker.release();
+  tick(audio, 108);
+  TEST_ASSERT_EQUAL_UINT(8896, M5.Speaker.consumed.size());
+  for (size_t i = 0; i < M5.Speaker.consumed.size(); ++i)
+    TEST_ASSERT_EQUAL_INT16(i < 4800 ? 11 : (i < 5300 ? 22 : 33), M5.Speaker.consumed[i]);
+  tick(audio, 251);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  tick(audio, 252);
+  assertStatus(audio, RobotAudio::Status::COMPLETE);
+  audio.releasePlaybackProducer();
+}
+
+void test_reply_long_producer_wrap_preserves_order_with_fixed_storage()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  constexpr size_t total = 24000 * 70;
+  size_t produced = 0;
+  uint32_t now = UINT32_MAX - 100;
+  while (produced != total || M5.Speaker.consumed.size() != total)
+  {
+    const size_t count = std::min<size_t>(1 + produced % 4096,
+        std::min<size_t>(total - produced, audio.playbackWritableBytes() / 2));
+    std::vector<int16_t> pcm(count);
+    for (size_t i = 0; i < count; ++i) pcm[i] = (produced + i) % 30001 - 15000;
+    TEST_ASSERT_EQUAL_UINT(count * 2, writePcm(audio, pcm));
+    produced += count;
+    if (produced == total) audio.finishQueuedPlayback();
+    tick(audio, now++);
+    if (!M5.Speaker.queued.empty()) M5.Speaker.release();
+    TEST_ASSERT_NOT_EQUAL(static_cast<int>(RobotAudio::Status::FAILED), static_cast<int>(audio.status()));
+  }
+  for (size_t i = 0; i < total; ++i)
+    TEST_ASSERT_EQUAL_INT16(static_cast<int16_t>(i % 30001 - 15000), M5.Speaker.consumed[i]);
+  TEST_ASSERT_EQUAL_UINT(1, fakeHeap().allocations);
+  TEST_ASSERT_EQUAL_UINT(65536, fakeHeap().bytes);
+  tick(audio, now++);
+  tick(audio, now + 144);
+  assertStatus(audio, RobotAudio::Status::COMPLETE);
+  audio.releasePlaybackProducer();
+}
+
+void test_reply_watchdog_cancel_join_and_late_producer_acknowledgment()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(9600, writePcm(audio, std::vector<int16_t>(4800, 44)));
+  const uint32_t started = UINT32_MAX - 100;
+  tick(audio, started);
+  tick(audio, started + 4999);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  bool joined = false;
+  M5.Speaker.onEnd = [&]() {
+    TEST_ASSERT_EQUAL_INT16(44, M5.Speaker.queued.front().data[0]);
+    TEST_ASSERT_FALSE(audio.prepareQueuedPlayback());
+    joined = true;
+  };
+  tick(audio, started + 5000);
+  M5.Speaker.onEnd = {};
+  TEST_ASSERT_TRUE(joined);
+  assertStatus(audio, RobotAudio::Status::FAILED);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotAudio::Error::SPEAKER_STALLED), static_cast<int>(audio.error()));
+  TEST_ASSERT_TRUE(audio.playbackCancelled());
+  tick(audio, started + 5001);
+  assertStatus(audio, RobotAudio::Status::FAILED);
+  TEST_ASSERT_EQUAL_UINT(0, audio.playbackWritableBytes());
+  TEST_ASSERT_EQUAL_UINT(0, writePcm(audio, std::vector<int16_t>(1, 55)));
+  TEST_ASSERT_FALSE(audio.finishQueuedPlayback());
+  TEST_ASSERT_FALSE(audio.startStreaming());
+  audio.stop();
+  TEST_ASSERT_FALSE(audio.startRecording());
+  audio.releasePlaybackProducer();
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(65536, audio.playbackWritableBytes());
+  TEST_ASSERT_EQUAL_UINT(1, fakeHeap().allocations);
+  audio.stop();
+  audio.releasePlaybackProducer();
+}
+
+void test_reply_reservation_survives_capture_and_both_workers_block_reuse()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback()); // Before worker publication.
+  TEST_ASSERT_FALSE(audio.startRecording());
+  TEST_ASSERT_TRUE(audio.startStreaming());
+  TEST_ASSERT_TRUE(RobotAudioTestAccess::borrowStream(audio));
+  TEST_ASSERT_EQUAL_UINT(2, fakeHeap().allocations); // Separate reusable rings.
+  for (unsigned i = 0; i < 156; ++i)
+  {
+    frames(audio, 1, i < 6 ? 1000 : 0);
+    RobotAudioTestAccess::drainStream(audio); // The worker uploads each classified frame.
+  }
+  assertStatus(audio, RobotAudio::Status::RECORDED);
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  TEST_ASSERT_EQUAL_UINT(14, writePcm(audio, std::vector<int16_t>(7, 77)));
+  TEST_ASSERT_TRUE(audio.finishQueuedPlayback());
+  tick(audio, 0);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  TEST_ASSERT_TRUE(M5.Speaker.running);
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  M5.Speaker.release();
+  tick(audio, 1);
+  tick(audio, 145);
+  assertStatus(audio, RobotAudio::Status::COMPLETE);
+  TEST_ASSERT_FALSE(audio.startStreaming());
+  audio.releasePlaybackProducer();
+  TEST_ASSERT_FALSE(audio.startStreaming()); // The capture reader still owns its ring.
+  RobotAudioTestAccess::releaseStream(audio);
+  TEST_ASSERT_TRUE(audio.startStreaming());
+  TEST_ASSERT_EQUAL_UINT(2, fakeHeap().allocations);
+}
+
+void test_reply_final_callback_and_cleanup_ack_do_not_skip_dma_drain()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(2, writePcm(audio, std::vector<int16_t>(1, 88)));
+  TEST_ASSERT_TRUE(audio.finishQueuedPlayback());
+  audio.releasePlaybackProducer(); // Network has ended, speaker has not started.
+  TEST_ASSERT_FALSE(audio.startStreaming());
+  tick(audio, UINT32_MAX - 100);
+  const auto request = M5.Speaker.release(false);
+  tick(audio, UINT32_MAX - 1);
+  tick(audio, 900);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  TEST_ASSERT_TRUE(M5.Speaker.running);
+  fakeMillis() = 901;
+  M5.Speaker.callback(M5.Speaker.context, request.data, request.channel);
+  tick(audio, 901);
+  tick(audio, 1044);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  tick(audio, 1045);
+  assertStatus(audio, RobotAudio::Status::COMPLETE);
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  audio.stop();
+  audio.releasePlaybackProducer();
+}
+
+void test_reply_driver_failures_empty_reply_and_producer_sample_contract()
+{
+  RobotAudio audio;
+  fakeHeap().fail = true;
+  TEST_ASSERT_FALSE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotAudio::Error::BUFFER_ALLOCATION), static_cast<int>(audio.error()));
+  fakeHeap().fail = false;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_TRUE(audio.finishQueuedPlayback());
+  tick(audio, 0);
+  assertStatus(audio, RobotAudio::Status::FAILED);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotAudio::Error::PLAY_REQUEST), static_cast<int>(audio.error()));
+  TEST_ASSERT_FALSE(audio.prepareQueuedPlayback());
+  audio.releasePlaybackProducer();
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  M5.Speaker.failBegin = true;
+  TEST_ASSERT_EQUAL_UINT(9600, writePcm(audio, std::vector<int16_t>(4800, 1)));
+  tick(audio, 1);
+  assertStatus(audio, RobotAudio::Status::FAILED);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotAudio::Error::SPEAKER_START), static_cast<int>(audio.error()));
+  TEST_ASSERT_NULL(M5.Speaker.callback);
+  audio.releasePlaybackProducer();
+  M5.Speaker.failBegin = false;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  const uint8_t split[] = {0x34, 0x12, 0x78};
+  TEST_ASSERT_EQUAL_UINT(0, audio.writePlaybackPcm(nullptr, 2));
+  TEST_ASSERT_EQUAL_UINT(0, audio.writePlaybackPcm(split, 1));
+  TEST_ASSERT_EQUAL_UINT(2, audio.writePlaybackPcm(split, 3));
+  TEST_ASSERT_EQUAL_UINT(65534, audio.playbackWritableBytes());
+  TEST_ASSERT_TRUE(audio.finishQueuedPlayback());
+  M5.Speaker.failPlay = true;
+  tick(audio, 2);
+  assertStatus(audio, RobotAudio::Status::FAILED);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotAudio::Error::PLAY_REQUEST), static_cast<int>(audio.error()));
+  TEST_ASSERT_FALSE(M5.Speaker.running);
+  TEST_ASSERT_NULL(M5.Speaker.callback);
+  audio.releasePlaybackProducer();
+  M5.Speaker.failPlay = false;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(9600, writePcm(audio, std::vector<int16_t>(4800, 1)));
+  tick(audio, 3);
+  M5.Speaker.running = false;
+  tick(audio, 4);
+  assertStatus(audio, RobotAudio::Status::FAILED);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotAudio::Error::SPEAKER_STOPPED), static_cast<int>(audio.error()));
+  TEST_ASSERT_NULL(M5.Speaker.callback);
+  audio.releasePlaybackProducer();
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(2, fakeHeap().allocations); // Failed attempt + reused ring.
+  audio.stop();
+  audio.releasePlaybackProducer();
+}
+
+void test_reply_watchdog_uses_callback_progress_across_clock_rollover()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(9600, writePcm(audio, std::vector<int16_t>(4800, 44)));
+  const uint32_t started = UINT32_MAX - 100;
+  tick(audio, started);
+  fakeMillis() = started + 4999;
+  M5.Speaker.release();
+  tick(audio, started + 5000); // A callback just before expiry restores progress.
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  tick(audio, started + 9999);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  tick(audio, started + 10000);
+  assertStatus(audio, RobotAudio::Status::FAILED);
+  audio.releasePlaybackProducer();
+}
+
+void test_reply_newer_callback_tick_cannot_underflow_watchdog_and_worker_can_cancel()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(9600, writePcm(audio, std::vector<int16_t>(4800, 44)));
+  tick(audio, UINT32_MAX - 1);
+  fakeMillis() = 0; // Speaker callback preempts a main update with an older now.
+  M5.Speaker.release();
+  audio.update(UINT32_MAX);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  TEST_ASSERT_TRUE(M5.Speaker.running);
+  const unsigned endCalls = M5.Speaker.endCalls;
+  audio.cancelQueuedPlayback(); // No task join or driver work on the worker.
+  TEST_ASSERT_EQUAL_UINT(endCalls, M5.Speaker.endCalls);
+  TEST_ASSERT_TRUE(audio.playbackCancelled());
+  TEST_ASSERT_EQUAL_UINT(0, audio.playbackWritableBytes());
+  tick(audio, 1);
+  assertStatus(audio, RobotAudio::Status::IDLE);
+  TEST_ASSERT_FALSE(M5.Speaker.running);
+  TEST_ASSERT_NULL(M5.Speaker.callback);
+  TEST_ASSERT_FALSE(audio.prepareQueuedPlayback());
+  audio.releasePlaybackProducer();
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  audio.stop();
+  audio.releasePlaybackProducer();
+}
+
+void captureRejectsPlaybackPreparation(bool stream)
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(stream ? audio.startStreaming() : audio.startRecording());
+  const size_t allocations = fakeHeap().allocations;
+  const unsigned micEndCalls = M5.Mic.endCalls;
+  const unsigned speakerEndCalls = M5.Speaker.endCalls;
+  const auto first = M5.Mic.queued.front();
+  const auto callback = M5.Mic.callback;
+  const auto context = M5.Mic.context;
+  for (bool allocationFailure : {false, true})
+  {
+    fakeHeap().fail = allocationFailure;
+    TEST_ASSERT_FALSE(audio.prepareQueuedPlayback());
+    TEST_ASSERT_EQUAL_UINT(allocations, fakeHeap().allocations);
+    TEST_ASSERT_EQUAL_UINT(micEndCalls, M5.Mic.endCalls);
+    TEST_ASSERT_EQUAL_UINT(speakerEndCalls, M5.Speaker.endCalls);
+    assertStatus(audio, RobotAudio::Status::RECORDING);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotAudio::Error::NONE), static_cast<int>(audio.error()));
+    TEST_ASSERT_TRUE(M5.Mic.running);
+    TEST_ASSERT_EQUAL_UINT(2, M5.Mic.queued.size());
+    TEST_ASSERT_EQUAL_PTR(first.data, M5.Mic.queued.front().data);
+    TEST_ASSERT_TRUE(callback == M5.Mic.callback);
+    TEST_ASSERT_EQUAL_PTR(context, M5.Mic.context);
+    TEST_ASSERT_EQUAL_UINT(0, audio.playbackWritableBytes());
+    TEST_ASSERT_TRUE(audio.playbackCancelled());
+  }
+  frames(audio, 1, 1000); // Capture completion/refill still works after rejection.
+  assertStatus(audio, RobotAudio::Status::RECORDING);
+  TEST_ASSERT_EQUAL_UINT(1, audio.completedFrameCount());
+  TEST_ASSERT_EQUAL_UINT(2, M5.Mic.queued.size());
+  audio.stop();
+  fakeHeap().fail = false;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback()); // Rejection reserved no producer.
+  audio.stop();
+  audio.releasePlaybackProducer();
+}
+
+void test_reply_prepare_rejects_active_standalone_capture_without_mutation()
+{
+  captureRejectsPlaybackPreparation(false);
+}
+
+void test_reply_prepare_rejects_active_unborrowed_streaming_capture_without_mutation()
+{
+  captureRejectsPlaybackPreparation(true);
+}
+
 int main()
 {
   UNITY_BEGIN();
@@ -258,5 +680,17 @@ int main()
   RUN_TEST(test_slow_updates_discard_tail_and_join_before_clip_is_visible);
   RUN_TEST(test_empty_driver_queue_waits_for_delayed_final_release_callback);
   RUN_TEST(test_allocation_and_driver_failures_release_ownership_for_retry);
+  RUN_TEST(test_reply_prebuffer_short_reply_and_maximum_volume_each_turn);
+  RUN_TEST(test_reply_backpressure_waits_for_pointer_release_and_final_dma_tail);
+  RUN_TEST(test_reply_underrun_rebuffers_and_finished_tail_resumes_in_order);
+  RUN_TEST(test_reply_long_producer_wrap_preserves_order_with_fixed_storage);
+  RUN_TEST(test_reply_watchdog_cancel_join_and_late_producer_acknowledgment);
+  RUN_TEST(test_reply_reservation_survives_capture_and_both_workers_block_reuse);
+  RUN_TEST(test_reply_final_callback_and_cleanup_ack_do_not_skip_dma_drain);
+  RUN_TEST(test_reply_driver_failures_empty_reply_and_producer_sample_contract);
+  RUN_TEST(test_reply_watchdog_uses_callback_progress_across_clock_rollover);
+  RUN_TEST(test_reply_newer_callback_tick_cannot_underflow_watchdog_and_worker_can_cancel);
+  RUN_TEST(test_reply_prepare_rejects_active_standalone_capture_without_mutation);
+  RUN_TEST(test_reply_prepare_rejects_active_unborrowed_streaming_capture_without_mutation);
   return UNITY_END();
 }

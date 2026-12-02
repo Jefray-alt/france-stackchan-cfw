@@ -46,6 +46,41 @@ retry, delayed driver callback, and joined capture-tail truncation. Their test
 access fixture reaches the private clip boundary without replacing production
 RobotTranscription with a competing class definition.
 
+Twelve additional test_audio cases exercise queued gateway playback with a separate
+64 KiB PSRAM ring, a 200 ms prebuffer and 1,024-sample blocks. A variable-size
+producer feeds 70 seconds of sample-exact 24 kHz PCM through repeated wrap with
+one allocation. The two-slot speaker fixture retains pointers until their own
+release callbacks, including delayed and out-of-order notifications after queue
+emptiness. Coverage includes backpressure, maximum master/channel volume before
+every reply, short finished replies, underrun/rebuffering, final DMA tail,
+allocation/start/play/stopped/stalled errors, cancellation and cleanup admission.
+Active standalone and unborrowed streaming capture reject playback preparation
+without allocation, driver teardown or state mutation, even with a failing heap.
+The capture-to-reply case retains the upload ring borrow while playback runs;
+both worker acknowledgments are required before another capture. Watchdog
+boundaries include uint32_t clock rollover and a callback newer than update(now).
+The mixer configuration stays intact; its actual output rate determines DMA
+drain, while playRaw declares the incoming PCM as 24 kHz mono signed16.
+
+Queued playback API ownership:
+
+- Main calls prepareQueuedPlayback before publishing a request to its worker.
+  This allocates/resets the reusable ring and reserves its producer ownership.
+  The same request may then startStreaming while the prepared reply is empty.
+- One worker checks playbackWritableBytes before reading PCM and writes only
+  complete little-endian samples through writePlaybackPcm. It retains any odd
+  byte in its parser and publishes finishQueuedPlayback only after a valid end.
+  finish does not release ownership. cancelQueuedPlayback only publishes an
+  atomic flag; the next main update or stop joins the drivers.
+- Main updates audio; PLAYING means the first speaker block was queued, and
+  COMPLETE means all callbacks and the conservative DMA tail have completed.
+  Only after the socket worker publishes its final cleanup acknowledgment may
+  main call releasePlaybackProducer (and release the capture stream borrow).
+  These acknowledgments may precede speaker completion; admission stays busy
+  until both driver and worker ownership have ended. stop cancels/joins drivers
+  immediately but retains worker storage until acknowledgment. RobotAudio must
+  outlive its worker.
+
 The WebSocket test_stream cases use the real audio ring, incremental adapter and
 voice parser. They cover every split of coalesced upgrade+ready, expected
 Sec-WebSocket-Accept and bounded header validation, delayed/missing readiness,

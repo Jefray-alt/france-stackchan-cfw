@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <vector>
 
 inline uint32_t& fakeMillis() { static uint32_t now = 0; return now; }
 inline uint32_t millis() { return fakeMillis(); }
@@ -70,22 +71,67 @@ struct FakeSpeaker
     size_t dma_buf_len = 128;
     uint8_t magnification = 16;
   };
-  bool running = false;
-  bool playing = false;
-  size_t playedSamples = 0;
-  Config config() const { return {}; }
-  void config(Config) {}
-  bool begin() { return running = true; }
-  bool isRunning() const { return running; }
-  bool isPlaying(uint8_t) const { return playing; }
-  void setVolume(uint8_t) {}
-  void setAllChannelVolume(uint8_t) {}
-  bool playRaw(const int16_t*, size_t count, uint32_t, bool, unsigned, uint8_t, bool)
+  struct Request
   {
-    playedSamples = count;
-    return playing = true;
+    const int16_t* data;
+    size_t count;
+    uint32_t rate;
+    bool stereo;
+    uint32_t repeat;
+    uint8_t channel;
+    uint8_t masterVolume;
+    uint8_t channelVolume;
+  };
+  bool running = false;
+  bool failBegin = false;
+  bool failPlay = false;
+  size_t playedSamples = 0;
+  unsigned endCalls = 0;
+  uint8_t masterVolume = 0;
+  uint8_t channelVolume = 0;
+  Config settings;
+  std::deque<Request> queued;
+  std::vector<int16_t> consumed;
+  void* context = nullptr;
+  void (*callback)(void*, const void*, uint8_t) = nullptr;
+  std::function<void()> onEnd;
+  Config config() const { return settings; }
+  void config(Config value) { settings = value; }
+  bool begin() { return running = !failBegin; }
+  bool isRunning() const { return running; }
+  size_t isPlaying(uint8_t) const { return queued.size(); }
+  void setVolume(uint8_t value) { masterVolume = value; }
+  void setAllChannelVolume(uint8_t value) { channelVolume = value; }
+  void setChannelVolume(uint8_t, uint8_t value) { channelVolume = value; }
+  void setBufferReleaseCallback(void* args, void (*func)(void*, const void*, uint8_t))
+  {
+    context = args;
+    callback = func;
   }
-  void end() { running = playing = false; }
+  bool playRaw(const int16_t* data, size_t count, uint32_t rate, bool stereo,
+      uint32_t repeat, uint8_t channel, bool stop)
+  {
+    if (failPlay || !running || stop || queued.size() >= 2) return false;
+    const Request request{data, count, rate, stereo, repeat, channel, masterVolume, channelVolume};
+    queued.push_back(request);
+    playedSamples = count;
+    return true;
+  }
+  Request release(bool notify = true)
+  {
+    const Request request = queued.front();
+    queued.pop_front();
+    consumed.insert(consumed.end(), request.data, request.data + request.count);
+    if (notify && callback) callback(context, request.data, request.channel);
+    return request;
+  }
+  void end()
+  {
+    ++endCalls;
+    if (onEnd) onEnd();
+    running = false;
+    queued.clear();
+  }
 };
 
 struct FakeTouch

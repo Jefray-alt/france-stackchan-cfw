@@ -3,6 +3,9 @@
 #include <M5Unified.h>
 #include <esp_heap_caps.h>
 
+#include <algorithm>
+#include <cstring>
+
 namespace
 {
   constexpr uint8_t kSpeakerVolume = 255;
@@ -14,6 +17,7 @@ RobotAudio::~RobotAudio()
   releaseHardware();
   heap_caps_free(samples);
   heap_caps_free(ring);
+  heap_caps_free(playbackRing);
 }
 
 bool RobotAudio::startRecording()
@@ -28,12 +32,25 @@ bool RobotAudio::startStreaming()
 
 bool RobotAudio::startCapture(bool stream)
 {
-  if (clipBorrowed || streamBorrowed || currentStatus == Status::RECORDING || currentStatus == Status::PLAYING)
+  // A request may reserve reply storage before its ready handshake/capture.
+  // Only its initial, still-empty streaming capture may enter that reservation.
+  const bool preparedCapture = stream && playbackPrepared && playbackProducerBorrowed
+      && playbackPhase.load(std::memory_order_acquire) == PlaybackPhase::ACCEPTING
+      && playbackWrittenBytes.load(std::memory_order_acquire) == 0
+      && !queuedSpeakerStarted;
+  const bool replyBusy = playbackPrepared && currentStatus != Status::COMPLETE
+      && currentStatus != Status::FAILED
+      && playbackPhase.load(std::memory_order_acquire) != PlaybackPhase::CANCELLED;
+  if (clipBorrowed || streamBorrowed || ((playbackProducerBorrowed || replyBusy) && !preparedCapture)
+      || currentStatus == Status::RECORDING || currentStatus == Status::PLAYING)
   {
     return false;
   }
 
-  stop();
+  if (!preparedCapture)
+  {
+    stop();
+  }
 
   streaming = stream;
   int16_t*& buffer = stream ? ring : samples;
@@ -211,33 +228,14 @@ void RobotAudio::processRecording()
 
 bool RobotAudio::startPlayback()
 {
-  if (clipBorrowed || streamBorrowed || streaming || currentStatus != Status::RECORDED)
+  if (clipBorrowed || streamBorrowed || playbackPrepared || streaming || currentStatus != Status::RECORDED)
   {
     return false;
   }
 
-  // The capture task must release the buffer before the speaker borrows it.
-  M5.Mic.end();
-  auto config = M5.Speaker.config();
-  config.magnification = 12; // Try 24–48; watch for distortion
-  M5.Speaker.config(config);
-  if (config.sample_rate == 0)
+  if (!beginSpeaker())
   {
-    return fail(Error::SPEAKER_START);
-  }
-
-  // Queue emptiness precedes audible completion. Allow the configured DMA
-  // capacity plus one mixer block to drain. Each block holds at most two
-  // 16-bit samples per 32-bit word (conservative for both output modes).
-  const uint64_t tailSamples =
-      (static_cast<uint64_t>(config.dma_buf_count) + 1) * config.dma_buf_len * 2;
-  drainDurationMs = (tailSamples * 1000 + config.sample_rate - 1) / config.sample_rate;
-
-  M5.Speaker.setVolume(kSpeakerVolume);
-  M5.Speaker.setAllChannelVolume(kSpeakerVolume);
-  if (!M5.Speaker.begin())
-  {
-    return fail(Error::SPEAKER_START);
+    return false;
   }
 
   if (!M5.Speaker.playRaw(
@@ -251,8 +249,40 @@ bool RobotAudio::startPlayback()
   return true;
 }
 
+bool RobotAudio::beginSpeaker()
+{
+  // The capture task must release all buffers before the speaker takes I2S.
+  M5.Mic.end();
+  auto config = M5.Speaker.config();
+  config.magnification = 12;
+  M5.Speaker.config(config);
+  if (config.sample_rate == 0)
+  {
+    return fail(Error::SPEAKER_START);
+  }
+
+  // Release callbacks precede audible completion. Allow the configured DMA
+  // capacity plus one mixer block to drain, conservatively in both I2S modes.
+  const uint64_t tailSamples =
+      (static_cast<uint64_t>(config.dma_buf_count) + 1) * config.dma_buf_len * 2;
+  drainDurationMs = (tailSamples * 1000 + config.sample_rate - 1) / config.sample_rate;
+  M5.Speaker.setVolume(kSpeakerVolume);
+  M5.Speaker.setAllChannelVolume(kSpeakerVolume);
+  M5.Speaker.setChannelVolume(kPlaybackChannel, kSpeakerVolume);
+  if (!M5.Speaker.begin())
+  {
+    return fail(Error::SPEAKER_START);
+  }
+  return true;
+}
+
 void RobotAudio::update(uint32_t now)
 {
+  if (playbackPrepared && currentStatus != Status::FAILED && playbackCancelled())
+  {
+    stop(); // The worker only publishes cancellation; hardware joins here.
+    return;
+  }
   if (currentStatus == Status::RECORDING)
   {
     if (streaming)
@@ -263,6 +293,11 @@ void RobotAudio::update(uint32_t now)
     {
       processRecording();
     }
+  }
+  else if (playbackPrepared && currentStatus != Status::FAILED && currentStatus != Status::COMPLETE
+      && playbackPhase.load(std::memory_order_acquire) != PlaybackPhase::CANCELLED)
+  {
+    processQueuedPlayback(now);
   }
   else if (currentStatus == Status::PLAYING)
   {
@@ -295,10 +330,11 @@ void RobotAudio::stop()
   }
 
   releaseHardware();
-  if (streamBorrowed)
+  playbackPrepared = false;
+  if (streamBorrowed || playbackProducerBorrowed)
   {
     currentStatus = Status::IDLE;
-    return; // Socket/reader still owns ring storage; admission stays busy.
+    return; // A worker still owns ring storage; admission stays busy.
   }
   currentStatus = Status::IDLE;
   currentError = Error::NONE;
@@ -310,11 +346,18 @@ void RobotAudio::releaseHardware()
 {
   // Do not use Speaker.stop(): it only queues a marker and does not join.
   // Keep samples alive and unchanged until both end() calls return.
+  playbackPhase.store(PlaybackPhase::CANCELLED, std::memory_order_release);
   streamPhase.store(StreamStatus::CANCELLED, std::memory_order_release);
   captureStopping.store(true, std::memory_order_release);
   M5.Mic.end();
   M5.Mic.setBufferReleaseCallback(nullptr, nullptr);
   M5.Speaker.end();
+  M5.Speaker.setBufferReleaseCallback(nullptr, nullptr);
+  queuedSpeakerStarted = false;
+  for (auto& slot : playbackSlots)
+  {
+    slot.inUse.store(false, std::memory_order_relaxed);
+  }
 }
 
 bool RobotAudio::fail(Error error)
@@ -454,5 +497,246 @@ void RobotAudio::processStreaming()
           std::memory_order_release);
       return;
     }
+  }
+}
+
+bool RobotAudio::prepareQueuedPlayback()
+{
+  if (clipBorrowed || streamBorrowed || playbackProducerBorrowed
+      || currentStatus == Status::RECORDING || currentStatus == Status::PLAYING
+      || (playbackPrepared && currentStatus != Status::COMPLETE && currentStatus != Status::FAILED
+          && playbackPhase.load(std::memory_order_acquire) != PlaybackPhase::CANCELLED))
+  {
+    return false;
+  }
+  if (!playbackRing)
+  {
+    playbackRing = static_cast<int16_t*>(heap_caps_malloc(
+        kPlaybackBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!playbackRing)
+    {
+      return fail(Error::BUFFER_ALLOCATION);
+    }
+  }
+
+  playbackWrittenBytes.store(0, std::memory_order_relaxed);
+  playbackReleasedBytes.store(0, std::memory_order_relaxed);
+  playbackQueuedBytes = 0;
+  nextPlaybackSlot = nextReleasedSlot = 0;
+  speakerReleaseCount.store(0, std::memory_order_relaxed);
+  observedSpeakerReleases = 0;
+  for (auto& slot : playbackSlots)
+  {
+    slot.inUse.store(false, std::memory_order_relaxed);
+    slot.released.store(false, std::memory_order_relaxed);
+  }
+  queuedSpeakerStarted = false;
+  drainingPlayback = false;
+  playbackBuffering = true;
+  playbackPrepared = true;
+  playbackProducerBorrowed = true;
+  if (currentStatus == Status::COMPLETE || currentStatus == Status::FAILED)
+  {
+    currentStatus = Status::IDLE;
+  }
+  currentError = Error::NONE;
+  playbackPhase.store(PlaybackPhase::ACCEPTING, std::memory_order_release);
+  return true;
+}
+
+size_t RobotAudio::playbackWritableBytes() const
+{
+  if (playbackPhase.load(std::memory_order_acquire) != PlaybackPhase::ACCEPTING)
+  {
+    return 0;
+  }
+  const uint32_t written = playbackWrittenBytes.load(std::memory_order_relaxed);
+  const uint32_t released = playbackReleasedBytes.load(std::memory_order_acquire);
+  return kPlaybackBytes - static_cast<uint32_t>(written - released);
+}
+
+size_t RobotAudio::writePlaybackPcm(const uint8_t* data, size_t bytes)
+{
+  const size_t accepted = std::min(bytes, playbackWritableBytes()) & ~size_t(1);
+  if (!data || accepted == 0)
+  {
+    return 0;
+  }
+  const uint32_t written = playbackWrittenBytes.load(std::memory_order_relaxed);
+  const size_t offset = written & (kPlaybackBytes - 1);
+  const size_t first = std::min(accepted, kPlaybackBytes - offset);
+  auto* destination = reinterpret_cast<uint8_t*>(playbackRing);
+  std::memcpy(destination + offset, data, first);
+  std::memcpy(destination, data + first, accepted - first);
+  // Cancellation may overlap the copy, but cannot reinitialize/free the ring
+  // until this worker acknowledges cleanup. Do not publish that cancelled PCM.
+  if (playbackCancelled())
+  {
+    return 0;
+  }
+  playbackWrittenBytes.store(written + accepted, std::memory_order_release);
+  return accepted;
+}
+
+bool RobotAudio::finishQueuedPlayback()
+{
+  auto expected = PlaybackPhase::ACCEPTING;
+  return playbackPhase.compare_exchange_strong(expected, PlaybackPhase::FINISHED,
+      std::memory_order_release, std::memory_order_relaxed);
+}
+
+void RobotAudio::cancelQueuedPlayback()
+{
+  playbackPhase.store(PlaybackPhase::CANCELLED, std::memory_order_release);
+}
+
+bool RobotAudio::playbackCancelled() const
+{
+  return playbackPhase.load(std::memory_order_acquire) == PlaybackPhase::CANCELLED;
+}
+
+void RobotAudio::releasePlaybackProducer()
+{
+  playbackProducerBorrowed = false;
+}
+
+void RobotAudio::playbackBufferReleased(void* context, const void* data, uint8_t channel)
+{
+  if (channel != kPlaybackChannel)
+  {
+    return;
+  }
+  auto& audio = *static_cast<RobotAudio*>(context);
+  for (auto& slot : audio.playbackSlots)
+  {
+    if (slot.inUse.load(std::memory_order_acquire) && slot.data.load(std::memory_order_relaxed) == data)
+    {
+      audio.speakerReleaseCount.fetch_add(1, std::memory_order_release);
+      // Last access to this slot: main may retire it immediately after acquire.
+      slot.released.store(true, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+void RobotAudio::processQueuedPlayback(uint32_t now)
+{
+  // Each slot remains immutable until its own callback, even when isPlaying()
+  // has dropped. Out-of-order callbacks cannot release preceding ring bytes.
+  for (unsigned i = 0; i < 2 && nextReleasedSlot != nextPlaybackSlot; ++i)
+  {
+    auto& slot = playbackSlots[nextReleasedSlot % 2];
+    if (!slot.released.load(std::memory_order_acquire))
+    {
+      break;
+    }
+    const uint32_t released = playbackReleasedBytes.load(std::memory_order_relaxed);
+    playbackReleasedBytes.store(released + slot.bytes, std::memory_order_release);
+    slot.inUse.store(false, std::memory_order_relaxed);
+    ++nextReleasedSlot;
+  }
+
+  if (queuedSpeakerStarted && !M5.Speaker.isRunning())
+  {
+    fail(Error::SPEAKER_STOPPED);
+    return;
+  }
+  const uint32_t releases = speakerReleaseCount.load(std::memory_order_acquire);
+  if (releases != observedSpeakerReleases)
+  {
+    observedSpeakerReleases = releases;
+    // Use the main clock when observing callback progress: a callback may have
+    // run at a newer millis() than the update(now) snapshot, even at rollover.
+    speakerProgressAt = now;
+  }
+  if (nextReleasedSlot != nextPlaybackSlot
+      && static_cast<uint32_t>(now - speakerProgressAt) >= kPlaybackStallMs)
+  {
+    fail(Error::SPEAKER_STALLED);
+    return;
+  }
+
+  const bool finished = playbackPhase.load(std::memory_order_acquire) == PlaybackPhase::FINISHED;
+  const uint32_t written = playbackWrittenBytes.load(std::memory_order_acquire);
+  uint32_t available = written - playbackQueuedBytes;
+  if (finished && available == 0 && nextReleasedSlot == nextPlaybackSlot)
+  {
+    if (!queuedSpeakerStarted)
+    {
+      fail(Error::PLAY_REQUEST); // An empty reply is not successful playback.
+    }
+    else if (!drainingPlayback)
+    {
+      drainingPlayback = true;
+      drainStartedAt = now;
+    }
+    else if (static_cast<uint32_t>(now - drainStartedAt) >= drainDurationMs)
+    {
+      M5.Speaker.end(); // Join before clearing callback or granting future reuse.
+      M5.Speaker.setBufferReleaseCallback(nullptr, nullptr);
+      queuedSpeakerStarted = false;
+      currentStatus = Status::COMPLETE;
+    }
+    return;
+  }
+
+  if (nextReleasedSlot == nextPlaybackSlot && !finished && available < kPlaybackPrebufferBytes)
+  {
+    playbackBuffering = true;
+  }
+  if (playbackBuffering)
+  {
+    if (available < kPlaybackPrebufferBytes && !finished)
+    {
+      return;
+    }
+    playbackBuffering = false;
+  }
+  if (!queuedSpeakerStarted)
+  {
+    if (!beginSpeaker())
+    {
+      return;
+    }
+    M5.Speaker.setBufferReleaseCallback(this, playbackBufferReleased);
+    queuedSpeakerStarted = true;
+  }
+
+  // The main task is the only speaker producer. Checking both driver slots and
+  // our callback-owned slots prevents playRaw() from waiting for queue room.
+  // At most two fixed blocks per update keeps face/touch work cooperative.
+  for (unsigned i = 0; i < 2 && available != 0; ++i)
+  {
+    if (nextPlaybackSlot - nextReleasedSlot == 2 || M5.Speaker.isPlaying(kPlaybackChannel) >= 2)
+    {
+      break;
+    }
+    const size_t offset = playbackQueuedBytes & (kPlaybackBytes - 1);
+    const size_t bytes = std::min<size_t>(available,
+        std::min(kPlaybackBlockSamples * sizeof(int16_t), kPlaybackBytes - offset));
+    if (bytes < kPlaybackBlockSamples * sizeof(int16_t) && !finished)
+    {
+      break;
+    }
+    auto& slot = playbackSlots[nextPlaybackSlot % 2];
+    slot.data.store(playbackRing + offset / sizeof(int16_t), std::memory_order_relaxed);
+    slot.bytes = bytes;
+    slot.released.store(false, std::memory_order_relaxed);
+    slot.inUse.store(true, std::memory_order_release);
+    if (nextPlaybackSlot == nextReleasedSlot)
+    {
+      speakerProgressAt = now;
+    }
+    ++nextPlaybackSlot;
+    playbackQueuedBytes += bytes;
+    available -= bytes;
+    if (!M5.Speaker.playRaw(slot.data.load(std::memory_order_relaxed), bytes / sizeof(int16_t), kPlaybackSampleRate,
+            false, 1, kPlaybackChannel, false))
+    {
+      fail(Error::PLAY_REQUEST);
+      return;
+    }
+    drainingPlayback = false;
+    currentStatus = Status::PLAYING;
   }
 }

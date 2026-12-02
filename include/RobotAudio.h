@@ -32,7 +32,8 @@ public:
     MICROPHONE_STOPPED,
     SPEAKER_START,
     PLAY_REQUEST,
-    SPEAKER_STOPPED
+    SPEAKER_STOPPED,
+    SPEAKER_STALLED
   };
 
   static constexpr uint32_t kSampleRate = 16000;
@@ -67,6 +68,34 @@ public:
   uint32_t lastCompletedFrameAt() const { return completedFrameAt.load(std::memory_order_relaxed); }
   size_t streamHighWaterFrames() const { return highWaterFrames.load(); }
 
+  static constexpr uint32_t kPlaybackSampleRate = 24000;
+  static constexpr size_t kPlaybackBytes = 65536;
+  static constexpr size_t kPlaybackBlockSamples = 1024;
+  static constexpr size_t kPlaybackPrebufferBytes = 9600; // 200 ms at 24 kHz.
+  static constexpr uint32_t kPlaybackStallMs = 5000;
+
+  // Main-task admission, before publishing the request to its one worker.
+  // Active capture/playback is rejected before allocation or state mutation.
+  // Reserves the reusable playback ring until releasePlaybackProducer().
+  // An empty prepared reply permits the same request's startStreaming(); the
+  // microphone must finish before update() starts the reply speaker.
+  bool prepareQueuedPlayback();
+  // Worker-only, single producer: complete signed16 little-endian mono samples.
+  // Check capacity BEFORE reading PCM from the socket; writes accept an even
+  // prefix only, without blocking. The transport retains any odd sample byte.
+  // No producer call may overlap prepare or follow the cleanup acknowledgment.
+  size_t playbackWritableBytes() const;
+  size_t writePlaybackPcm(const uint8_t* data, size_t bytes);
+  bool finishQueuedPlayback();
+  // Worker-safe cancellation publication only; the next main update/stop joins
+  // hardware. Retains the producer reservation until cleanup acknowledgment.
+  void cancelQueuedPlayback();
+  bool playbackCancelled() const;
+  // Main-task only, AFTER worker/socket cleanup publication guarantees its last
+  // access. stop()/fail() join the speaker but cannot grant reuse before this.
+  // The RobotAudio instance must outlive its worker, including on destruction.
+  void releasePlaybackProducer();
+
   RobotAudio() = default;
   ~RobotAudio();
   RobotAudio(const RobotAudio &) = delete;
@@ -82,6 +111,8 @@ public:
   // Cancels either operation, invalidates the clip, and returns to IDLE.
   // A borrowed clip stays intact. A borrowed stream stops its driver immediately
   // but keeps its ring reserved until the transport acknowledges socket cleanup.
+  // Prepared playback cancels immediately but retains producer storage until
+  // releasePlaybackProducer() acknowledges the worker.
   // M5Unified end() synchronously releases driver ownership and may wait.
   void stop();
   Status status() const { return currentStatus; }
@@ -100,6 +131,36 @@ private:
   bool streamDrained() const;
   bool startCapture(bool stream);
   void processStreaming();
+
+  enum class PlaybackPhase { CANCELLED, ACCEPTING, FINISHED };
+  struct PlaybackSlot
+  {
+    std::atomic<const int16_t*> data{nullptr};
+    size_t bytes = 0;
+    std::atomic<bool> inUse{false};
+    std::atomic<bool> released{false};
+  };
+  static_assert((kPlaybackBytes & (kPlaybackBytes - 1)) == 0,
+      "Power-of-two ring preserves offsets across uint32_t counter rollover");
+  int16_t* playbackRing = nullptr;
+  bool playbackPrepared = false; // Main task only.
+  bool playbackProducerBorrowed = false; // Main task only.
+  bool queuedSpeakerStarted = false;
+  bool playbackBuffering = true;
+  std::atomic<PlaybackPhase> playbackPhase{PlaybackPhase::CANCELLED};
+  std::atomic<uint32_t> playbackWrittenBytes{0}; // Worker -> main.
+  std::atomic<uint32_t> playbackReleasedBytes{0}; // Main -> worker.
+  uint32_t playbackQueuedBytes = 0; // Main task only.
+  uint32_t nextPlaybackSlot = 0;
+  uint32_t nextReleasedSlot = 0;
+  PlaybackSlot playbackSlots[2];
+  std::atomic<uint32_t> speakerReleaseCount{0};
+  uint32_t observedSpeakerReleases = 0;
+  uint32_t speakerProgressAt = 0; // Main clock; callbacks may run after update(now).
+
+  static void playbackBufferReleased(void* context, const void* data, uint8_t channel);
+  bool beginSpeaker();
+  void processQueuedPlayback(uint32_t now);
 
   int16_t* ring = nullptr;
   bool streaming = false;
