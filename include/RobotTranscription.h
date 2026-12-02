@@ -22,6 +22,7 @@ public:
     WIFI_DISCONNECTED,
     BUSY,
     INVALID_CLIP,
+    PLAYBACK_UNAVAILABLE,
     CONNECT_FAILED,
     IO_FAILED,
     TIMED_OUT,
@@ -45,6 +46,7 @@ public:
   {
     uint32_t requestId = 0;
     Error error = Error::NONE;
+    bool audioReply = false; // response.done accepted; speaker may still drain.
     size_t textLength = 0;
     // Use textLength when printing; valid UTF-8 can include embedded NUL.
     char text[TranscriptionProtocol::kMaxTranscriptBytes + 1] = {};

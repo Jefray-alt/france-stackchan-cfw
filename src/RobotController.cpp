@@ -31,6 +31,14 @@ void RobotController::update()
 {
   const bool wasPressed = M5.Touch.getDetail().wasPressed();
   const uint32_t now = millis();
+  const bool wasThinking = stateMachine.getState() == RobotState::THINKING;
+  if (stateMachine.thinkingTimedOut(now))
+  {
+    // Expiry gates the first speaker request, before audio can start it. Use
+    // this same admission clock for the THINKING decision below.
+    audio.stop();
+    transcription.cancel();
+  }
   audio.update(now);
 
   // Cache an acknowledgment if it races the final capture update. A valid
@@ -57,6 +65,8 @@ void RobotController::update()
         ? RobotStateMachine::ResultStatus::CANCELLED
         : error != RobotTranscription::Error::NONE
         ? RobotStateMachine::ResultStatus::FAILED
+        : transcriptionResult.audioReply
+        ? RobotStateMachine::ResultStatus::AUDIO
         : (transcriptionResult.textLength == 0 ? RobotStateMachine::ResultStatus::EMPTY
             : RobotStateMachine::ResultStatus::TRANSCRIPT);
   }
@@ -67,7 +77,7 @@ void RobotController::update()
     inputs.resultStatus = RobotStateMachine::ResultStatus::FAILED;
   }
 
-  const bool changed = stateMachine.update(wasPressed, millis(), inputs);
+  const bool changed = stateMachine.update(wasPressed, wasThinking ? now : millis(), inputs);
   applyDecision(changed, error);
   if (stateMachine.getState() == RobotState::IDLE)
   {
@@ -127,13 +137,19 @@ void RobotController::applyDecision(bool stateChanged,
     case Failure::CAPTURE_TIMED_OUT:
       Serial.println("Robot capture timed out");
       break;
+    case Failure::PLAYBACK_FAILED:
+      Serial.printf("Robot playback failed (driver error %d)\n", static_cast<int>(audio.error()));
+      break;
     case Failure::TRANSCRIPTION_UNAVAILABLE:
     case Failure::TRANSCRIPTION_FAILED:
       Serial.printf("Transcription failed: %s", RobotTranscription::errorMessage(error));
       Serial.println();
       break;
-    case Failure::TRANSCRIPTION_TIMED_OUT:
-      Serial.println("Transcription timed out; retry after transport cleanup");
+    case Failure::PREPARATION_TIMED_OUT:
+      Serial.println("Voice session preparation timed out (10 seconds); retry after transport cleanup");
+      break;
+    case Failure::REPLY_START_TIMED_OUT:
+      Serial.println("Reply timed out before playback (30 seconds); retry after transport cleanup");
       break;
     case Failure::NONE:
       break;
@@ -142,6 +158,14 @@ void RobotController::applyDecision(bool stateChanged,
   if (stateMachine.actions().completion == RobotStateMachine::Completion::TRANSCRIPT)
   {
     Serial.print("Transcript: ");
+    Serial.write(reinterpret_cast<const uint8_t*>(transcriptionResult.text),
+        transcriptionResult.textLength);
+    Serial.println();
+  }
+  else if (stateMachine.actions().completion == RobotStateMachine::Completion::AUDIO
+      && transcriptionResult.textLength)
+  {
+    Serial.print("Assistant: ");
     Serial.write(reinterpret_cast<const uint8_t*>(transcriptionResult.text),
         transcriptionResult.textLength);
     Serial.println();

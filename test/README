@@ -25,6 +25,9 @@ Controller cases use explicit uint32_t timestamps and individual press events.
 Preparation cases call update directly and assert idle/no microphone before
 ready, busy/double-tap rejection, request IDs allocated at the initial tap,
 10-second readiness expiry, one failure, and cleanup/late-result admission.
+Lifecycle cases distinguish the 10-second preparation and 30-second reply-start
+Serial diagnostics, including readiness at the exact setup deadline, rollover,
+once-only reporting, and the separate worker transport-timeout failure path.
 Capture regression cases model an immediately ready gateway and successful stream
 attachment. Readiness requests capture while remaining IDLE; captureAttached(now)
 acknowledges successful microphone startup and ring attachment before LISTENING.
@@ -34,8 +37,20 @@ They cover ten capture/result cycles, busy/held presses, idle sleep and repeated
 wake/fresh taps, once-only completion/failure, stale IDs and cleanup acknowledgment.
 The one-second progress watchdog starts after attachment, follows actual driver
 completion rather than delayed observation, and handles rollover and 70-second
-capture. The 30-second thinking deadline starts at capture end and wins over a
-result at its exact boundary.
+capture. The 30-second thinking deadline starts at capture end and gates the initial
+speaker request at its exact boundary. The main admission snapshot is also used
+for that THINKING decision; later worker publication cannot start playback and
+then fail the same turn against a newer clock. Once speaking, there is no total
+duration cap. Completion requires the active response.done result, worker
+release and audio COMPLETE, in either cleanup/drain order. Busy taps during
+underrun, drain and cleanup never start a capture. Lifecycle cases assert real
+speaker requests, once-only Assistant/legacy Serial text, error cancellation and
+fresh-turn recovery; transport cleanup remains an explicit boundary fixture.
+Two consecutive AUDIO replies reuse the same capture/playback allocations and
+wait for fresh second-session readiness. A second readiness signal arriving at
+the 10-second deadline fails, holds admission until cleanup, then allows a fresh
+tap to complete another AUDIO reply. The RTOS worker and live gateway remain
+outside these lifecycle fixtures.
 
 The eight bounded test_audio cases retain record/replay regression coverage:
 queued 20 ms frames, the exact ten-second standalone sample cap, initial quiet,
@@ -81,8 +96,20 @@ Queued playback API ownership:
   immediately but retains worker storage until acknowledgment. RobotAudio must
   outlive its worker.
 
-The WebSocket test_stream cases use the real audio ring, incremental adapter and
-voice parser. They cover every split of coalesced upgrade+ready, expected
+The WebSocket test_stream cases use the real capture and playback rings,
+incremental adapter and voice parser. A 70-second, 3,360,000-byte reply in a
+single legal 64-bit WebSocket frame fills the playback ring, pauses reads for
+six seconds without consuming more socket bytes, then resumes and plays every
+sample in order through wrap. It runs beyond 70 seconds on the fixture clock
+with two fixed ring allocations. Other reply cases cover variable message
+sizes, fragmented binary with control interleaving, one-byte socket splits,
+samples split across messages, optional/oversized assistant text, short replies,
+empty/odd done, legacy completion rejected after any PCM byte, invalid length
+encodings, early binary/done, unrelated events,
+network watchdog rollover, gateway error/EOF after speaker startup, cleanup
+ownership and more than 48 kB/s receive capacity at a 10 ms poll cadence,
+including coalesced two-byte deltas. Reserved reads also cover half-sample and
+header boundaries with only two writable ring bytes. They cover every split of coalesced upgrade+ready, expected
 Sec-WebSocket-Accept and bounded header validation, delayed/missing readiness,
 70-second ordered PCM through ring wrap, exact joined tail then one audio.stop,
 partial masked-frame writes retaining immutable slots, quiet/noise cancellation,
@@ -94,7 +121,11 @@ frame-send deadlines reject trickle backpressure. First-result 24999/25000 ms
 and fragmented-message 4999/5000 ms boundaries reject late readable data; control
 pings cannot keep a stalled text message alive. Complete ignored events restore
 the original 25-second first-result deadline rather than leaving the partial-text
-five-second timer active. Coalesced pings keep the latest pending Pong payload,
+five-second timer active. A timely legacy text payload can finish after the
+25-second first-data boundary within its existing five-second progress window.
+After relevant audio/assistant data, pings and unrelated events cannot extend
+the separate reply-progress deadline. Only deliberate full-ring read pauses
+are excluded; speaker progress remains independently guarded. Coalesced pings keep the latest pending Pong payload,
 including while a partially emitted PCM frame holds the write boundary.
 
 Before completing stop, the adapter drains currently readable input to would-block
@@ -117,7 +148,7 @@ Preparation cancellation starts
 no mic and never sends stop. Cleanup acknowledgment in the fixture models the
 point at which the real socket owner has stopped reading and closed.
 
-The nine voice-codec cases cover numeric ws:// endpoints and exact /v1/voice,
+The voice-codec cases cover numeric ws:// endpoints and exact /v1/voice,
 default/explicit ports, unsupported TLS/credentials/query/fragment, exact stop
 JSON, ready/error/ignored events, JSON escapes, multilingual UTF-8 and surrogate
 pairs, embedded NUL with explicit length, empty/maximum transcripts, every fragment
@@ -125,6 +156,13 @@ split, final-fragment parsing, reset and latched status. Canary buffers verify
 2,048 decoded bytes and 12,544 assembled JSON bytes, including full \uXXXX
 expansion. Malformed JSON/UTF-8, invalid surrogates, duplicate root type/text and
 nesting beyond 16 fail. Valid unknown events are ignored after full validation.
+Assistant transcripts and response.done are recognized. The message parser can
+preserve optional text across later events. Overlong optional text is omitted;
+the canonical type-first gateway event can exceed the JSON buffer without
+allocating. Its discarded string still validates escapes, surrogate pairs,
+raw UTF-8 and the terminal JSON boundary. Noncanonical oversized JSON and legacy
+transcripts retain their storage errors. Canary coverage includes 70,000-byte
+assistant text and malformed discarded tails.
 The obsolete HTTP codec and HTTP-only firmware tests were removed; the bundled
 backend keeps its independent Node regression tests.
 

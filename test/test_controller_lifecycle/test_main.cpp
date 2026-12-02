@@ -3,6 +3,7 @@
 #include <esp_heap_caps.h>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -15,20 +16,38 @@ namespace
 {
   struct SerialFixture
   {
-    void printf(const char*, ...)
+    std::string output;
+    void printf(const char* format, ...)
     {
+      char buffer[256];
+      va_list args;
+      va_start(args, format);
+      vsnprintf(buffer, sizeof(buffer), format, args);
+      va_end(args);
+      output += buffer;
     }
-    void println(const char* = "")
+    void println(const char* value = "")
     {
+      output += value;
+      output += '\n';
     }
-    void print(const char*)
+    void print(const char* value)
     {
+      output += value;
     }
-    void write(const uint8_t*, size_t)
+    void write(const uint8_t* bytes, size_t count)
     {
+      output.append(reinterpret_cast<const char*>(bytes), count);
     }
   } Serial;
 
+  RobotAudio* replyAudio = nullptr;
+  uint32_t sessionId = 0;
+  std::function<void()> onPoll;
+  bool cleanupReady = false;
+  bool cancelRequested = false;
+  RobotTranscription::Error earlyError = RobotTranscription::Error::NONE;
+  RobotTranscription::Result workerResult;
   bool gatewayReady = false;
   bool failAttachment = false;
   bool attached = false;
@@ -47,9 +66,16 @@ RobotTranscription::Readiness RobotTranscription::readiness() const
 {
   return pending ? Readiness::BUSY : Readiness::READY;
 }
-RobotTranscription::Error RobotTranscription::startSession(RobotAudio& audio, uint32_t, uint32_t)
+RobotTranscription::Error RobotTranscription::startSession(RobotAudio& audio, uint32_t id, uint32_t)
 {
-  requestedAudio = &audio;
+  if (!audio.prepareQueuedPlayback())
+  {
+    return Error::PLAYBACK_UNAVAILABLE;
+  }
+  requestedAudio = replyAudio = &audio;
+  sessionId = id;
+  earlyError = Error::NONE;
+  cancelRequested = false;
   pending = true;
   return Error::NONE;
 }
@@ -73,21 +99,38 @@ RobotTranscription::Error RobotTranscription::attachStream()
 }
 void RobotTranscription::cancel()
 {
+  cancelRequested = pending;
+}
+RobotTranscription::Error RobotTranscription::activeError() const
+{
+  return pending ? earlyError : Error::NONE;
+}
+bool RobotTranscription::poll(Result& result)
+{
+  if (onPoll) onPoll();
+  // Model the socket worker consuming classified capture frames. Playback uses
+  // the real producer/consumer ring; only actual socket/RTOS work is replaced.
+  if (pending && borrowed)
+  {
+    while (requestedAudio->streamFrame())
+    {
+      requestedAudio->releaseStreamFrame();
+    }
+  }
+  if (!pending || !cleanupReady)
+  {
+    return false;
+  }
+  cleanupReady = false;
+  result = workerResult;
   if (borrowed)
   {
     requestedAudio->releaseStream();
   }
-  borrowed = false;
-  attached = false;
-  pending = false;
-}
-RobotTranscription::Error RobotTranscription::activeError() const
-{
-  return Error::NONE;
-}
-bool RobotTranscription::poll(Result&)
-{
-  return false;
+  requestedAudio->releasePlaybackProducer();
+  borrowed = attached = pending = false;
+  requestedAudio = nullptr;
+  return true;
 }
 const char* RobotTranscription::errorMessage(Error)
 {
@@ -116,6 +159,13 @@ void setUp()
   fakeHeap() = FakeHeap{};
   fakeMillis() = 100;
   gatewayReady = failAttachment = attached = false;
+  replyAudio = nullptr;
+  sessionId = 0;
+  cleanupReady = cancelRequested = false;
+  onPoll = {};
+  earlyError = RobotTranscription::Error::NONE;
+  workerResult = RobotTranscription::Result{};
+  Serial.output.clear();
   displayed = RobotState::IDLE;
   displayedStates.clear();
   events.clear();
@@ -182,9 +232,398 @@ void test_microphone_and_attachment_failures_never_display_listening()
   }
 }
 
+void finishCapture(RobotController& controller)
+{
+  controller.update();
+  TEST_ASSERT_TRUE(M5.Mic.running);
+  for (unsigned i = 0; i < 156; ++i)
+  {
+    fakeMillis() += 20;
+    M5.Mic.release(i < 6 ? 1000 : 0);
+    controller.update();
+  }
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::THINKING), static_cast<int>(displayed));
+  TEST_ASSERT_FALSE(M5.Mic.running);
+}
+
+void queueReply(RobotController& controller)
+{
+  std::vector<uint8_t> pcm(RobotAudio::kPlaybackPrebufferBytes, 0x21);
+  TEST_ASSERT_EQUAL_UINT(pcm.size(), replyAudio->writePlaybackPcm(pcm.data(), pcm.size()));
+  M5.Touch.pressed = true;
+  controller.update();
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::SPEAKING), static_cast<int>(displayed));
+  TEST_ASSERT_TRUE(M5.Speaker.running);
+}
+
+void acknowledgeReply(bool audio, const char* text, RobotTranscription::Error error = RobotTranscription::Error::NONE)
+{
+  workerResult = RobotTranscription::Result{};
+  workerResult.requestId = sessionId;
+  workerResult.audioReply = audio;
+  workerResult.error = error;
+  workerResult.textLength = std::strlen(text);
+  std::memcpy(workerResult.text, text, workerResult.textLength);
+  cleanupReady = true;
+}
+
+void drainSpeaker(RobotController& controller)
+{
+  for (unsigned i = 0; i < 100 && M5.Speaker.running; ++i)
+  {
+    while (!M5.Speaker.queued.empty())
+    {
+      M5.Speaker.release();
+    }
+    fakeMillis() += 43;
+    M5.Touch.pressed = true; // Busy taps during underrun/tail/drain never capture.
+    controller.update();
+  }
+  TEST_ASSERT_FALSE(M5.Speaker.running);
+  TEST_ASSERT_FALSE(M5.Mic.running);
+}
+
+void completeAudioReply(RobotController& controller, const char* text, bool cleanupFirst)
+{
+  queueReply(controller);
+  TEST_ASSERT_TRUE(replyAudio->finishQueuedPlayback());
+  if (cleanupFirst)
+  {
+    acknowledgeReply(true, text);
+    controller.update();
+  }
+  drainSpeaker(controller);
+  if (!cleanupFirst)
+  {
+    acknowledgeReply(true, text);
+    controller.update();
+  }
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+}
+
+void test_consecutive_audio_turns_wait_for_fresh_second_readiness_and_reuse_storage()
+{
+  for (uint32_t readyDelay : {0u, 9999u})
+  {
+    setUp();
+    RobotController controller;
+    admitTap(controller);
+    finishCapture(controller);
+    completeAudioReply(controller, "first", true);
+    const auto firstId = sessionId;
+    // Production startSession resets session.ready. Give the boundary fixture
+    // a fresh readiness signal too, rather than inheriting the previous turn.
+    gatewayReady = false;
+    M5.Touch.pressed = true;
+    controller.update();
+    const auto admittedAt = fakeMillis();
+    TEST_ASSERT_NOT_EQUAL(firstId, sessionId);
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    TEST_ASSERT_FALSE(attached);
+    if (readyDelay)
+    {
+      fakeMillis() = admittedAt + readyDelay - 1;
+      M5.Touch.pressed = true; // A busy tap cannot restart the preparation clock.
+      controller.update();
+      TEST_ASSERT_FALSE(M5.Mic.running);
+      TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+    }
+    fakeMillis() = admittedAt + readyDelay;
+    gatewayReady = true;
+    controller.update();
+    TEST_ASSERT_TRUE(M5.Mic.running);
+    TEST_ASSERT_TRUE(attached);
+    finishCapture(controller);
+    completeAudioReply(controller, "second", false);
+    for (const char* text : {"Assistant: first\n", "Assistant: second\n"})
+    {
+      const auto logged = Serial.output.find(text);
+      TEST_ASSERT_NOT_EQUAL(std::string::npos, logged);
+      TEST_ASSERT_EQUAL_UINT(std::string::npos, Serial.output.find(text, logged + 1));
+    }
+    TEST_ASSERT_EQUAL_UINT(std::string::npos, Serial.output.find("timed out"));
+    TEST_ASSERT_EQUAL_UINT(2, fakeHeap().allocations); // One capture + one playback ring.
+  }
+}
+
+void test_second_turn_late_readiness_waits_for_cleanup_then_fresh_tap_recovers()
+{
+  RobotController controller;
+  admitTap(controller);
+  finishCapture(controller);
+  completeAudioReply(controller, "first", false);
+  gatewayReady = false;
+  M5.Touch.pressed = true;
+  controller.update();
+  const auto secondId = sessionId;
+  fakeMillis() += 10000;
+  gatewayReady = true;
+  controller.update();
+  TEST_ASSERT_TRUE(cancelRequested);
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  TEST_ASSERT_NOT_EQUAL(std::string::npos,
+      Serial.output.find("Voice session preparation timed out (10 seconds)"));
+  M5.Touch.pressed = true;
+  controller.update();
+  TEST_ASSERT_EQUAL_UINT32(secondId, sessionId);
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  acknowledgeReply(false, "", RobotTranscription::Error::CANCELLED);
+  M5.Touch.pressed = true;
+  controller.update(); // The coincident cleanup tap is still busy.
+  TEST_ASSERT_EQUAL_UINT32(secondId, sessionId);
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  gatewayReady = false;
+  M5.Touch.pressed = true;
+  controller.update();
+  TEST_ASSERT_NOT_EQUAL(secondId, sessionId);
+  TEST_ASSERT_FALSE(cancelRequested);
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  gatewayReady = true;
+  controller.update();
+  finishCapture(controller);
+  completeAudioReply(controller, "recovered", true);
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, Serial.output.find("Assistant: recovered\n"));
+  TEST_ASSERT_EQUAL_UINT(2, fakeHeap().allocations);
+}
+
+void test_reply_face_waits_for_both_cleanup_and_dma_drain_then_logs_once()
+{
+  for (bool cleanupFirst : {false, true})
+  {
+    setUp();
+    RobotController controller;
+    admitTap(controller);
+    finishCapture(controller);
+    queueReply(controller);
+    TEST_ASSERT_TRUE(replyAudio->finishQueuedPlayback());
+    if (cleanupFirst)
+    {
+      acknowledgeReply(true, "hello");
+      controller.update();
+      TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::SPEAKING), static_cast<int>(displayed));
+      TEST_ASSERT_TRUE(M5.Speaker.running);
+    }
+    drainSpeaker(controller);
+    if (!cleanupFirst)
+    {
+      TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::SPEAKING), static_cast<int>(displayed));
+      TEST_ASSERT_EQUAL_UINT(std::string::npos, Serial.output.find("Assistant:"));
+      acknowledgeReply(true, "hello");
+      M5.Touch.pressed = true;
+      controller.update();
+    }
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+    const auto assistant = Serial.output.find("Assistant: hello\n");
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, assistant);
+    controller.update();
+    TEST_ASSERT_EQUAL_UINT(std::string::npos, Serial.output.find("Assistant:", assistant + 1));
+    M5.Touch.pressed = true;
+    controller.update();
+    controller.update();
+    TEST_ASSERT_TRUE(M5.Mic.running); // Fresh turn admitted after both owners end.
+  }
+}
+
+void test_network_or_speaker_failure_stops_once_and_recovery_waits_for_ack()
+{
+  for (bool speakerFails : {false, true})
+  {
+    setUp();
+    RobotController controller;
+    admitTap(controller);
+    finishCapture(controller);
+    queueReply(controller);
+    if (speakerFails)
+    {
+      M5.Speaker.running = false;
+    }
+    else
+    {
+      earlyError = RobotTranscription::Error::IO_FAILED;
+    }
+    controller.update();
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+    TEST_ASSERT_FALSE(M5.Speaker.running);
+    TEST_ASSERT_TRUE(cancelRequested);
+    const auto diagnostic = Serial.output;
+    for (unsigned i = 0; i < 3; ++i)
+    {
+      M5.Touch.pressed = true;
+      controller.update();
+      TEST_ASSERT_FALSE(M5.Mic.running);
+      TEST_ASSERT_EQUAL_STRING(diagnostic.c_str(), Serial.output.c_str());
+    }
+    acknowledgeReply(true, "stale", RobotTranscription::Error::IO_FAILED);
+    M5.Touch.pressed = true;
+    controller.update();
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    TEST_ASSERT_EQUAL_UINT(std::string::npos, Serial.output.find("Assistant:"));
+    M5.Touch.pressed = true;
+    controller.update();
+    controller.update();
+    TEST_ASSERT_TRUE(M5.Mic.running);
+  }
+}
+
+void test_legacy_transcript_is_serial_only_and_optional_reply_text_is_not_required()
+{
+  RobotController controller;
+  admitTap(controller);
+  finishCapture(controller);
+  acknowledgeReply(false, "legacy");
+  controller.update();
+  TEST_ASSERT_FALSE(M5.Speaker.running);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, Serial.output.find("Transcript: legacy\n"));
+  M5.Touch.pressed = true;
+  controller.update();
+  finishCapture(controller);
+  queueReply(controller);
+  TEST_ASSERT_TRUE(replyAudio->finishQueuedPlayback());
+  acknowledgeReply(true, "");
+  controller.update();
+  drainSpeaker(controller);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+  TEST_ASSERT_EQUAL_UINT(std::string::npos, Serial.output.find("No speech detected"));
+  TEST_ASSERT_EQUAL_UINT(std::string::npos, Serial.output.find("Assistant:"));
+}
+
+void test_thinking_deadline_gates_initial_speaker_admission_on_one_clock()
+{
+  for (uint32_t wait : {29999u, 30000u})
+  {
+    setUp();
+    RobotController controller;
+    admitTap(controller);
+    finishCapture(controller);
+    const auto endedAt = fakeMillis();
+    std::vector<uint8_t> pcm(RobotAudio::kPlaybackPrebufferBytes, 0x21);
+    TEST_ASSERT_EQUAL_UINT(pcm.size(), replyAudio->writePlaybackPcm(pcm.data(), pcm.size()));
+    fakeMillis() = endedAt + wait;
+    if (wait == 29999)
+    {
+      onPoll = []() { fakeMillis() += 5; }; // Publish after audio's snapshot.
+    }
+    controller.update();
+    onPoll = {};
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(wait == 30000 ? RobotState::IDLE : RobotState::SPEAKING),
+        static_cast<int>(displayed));
+    TEST_ASSERT_EQUAL_UINT(wait == 30000 ? 0 : RobotAudio::kPlaybackBlockSamples, M5.Speaker.playedSamples);
+    if (wait == 30000)
+    {
+      TEST_ASSERT_NOT_EQUAL(std::string::npos,
+          Serial.output.find("Reply timed out before playback (30 seconds); retry after transport cleanup\n"));
+      TEST_ASSERT_TRUE(cancelRequested);
+      const auto diagnostic = Serial.output;
+      controller.update();
+      TEST_ASSERT_EQUAL_STRING(diagnostic.c_str(), Serial.output.c_str());
+    }
+  }
+}
+
+void test_preparation_deadline_reports_its_phase_once_and_rejects_late_readiness()
+{
+  for (uint32_t start : {100u, 0xfffff000u})
+  {
+    setUp();
+    fakeMillis() = start;
+    RobotController controller;
+    admitTap(controller);
+    gatewayReady = false;
+    fakeMillis() = start + 9999;
+    controller.update();
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    TEST_ASSERT_EQUAL_UINT(std::string::npos, Serial.output.find("timed out"));
+    gatewayReady = true;
+    fakeMillis() = start + 10000;
+    controller.update();
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    TEST_ASSERT_TRUE(cancelRequested);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos,
+        Serial.output.find("Voice session preparation timed out (10 seconds); retry after transport cleanup\n"));
+    const auto diagnostic = Serial.output;
+    controller.update();
+    TEST_ASSERT_EQUAL_STRING(diagnostic.c_str(), Serial.output.c_str());
+  }
+}
+
+void test_transport_timeout_keeps_its_worker_diagnostic()
+{
+  RobotController controller;
+  admitTap(controller);
+  finishCapture(controller);
+  earlyError = RobotTranscription::Error::TIMED_OUT;
+  controller.update();
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+  TEST_ASSERT_TRUE(cancelRequested);
+  TEST_ASSERT_NOT_EQUAL(std::string::npos,
+      Serial.output.find("Transcription failed: fixture error\n"));
+  TEST_ASSERT_EQUAL_UINT(std::string::npos, Serial.output.find("seconds"));
+  const auto diagnostic = Serial.output;
+  controller.update();
+  TEST_ASSERT_EQUAL_STRING(diagnostic.c_str(), Serial.output.c_str());
+}
+
+void test_brief_underrun_keeps_speaking_and_busy_taps_do_not_capture()
+{
+  RobotController controller;
+  admitTap(controller);
+  finishCapture(controller);
+  queueReply(controller);
+  while (!M5.Speaker.queued.empty())
+  {
+    M5.Speaker.release();
+  }
+  fakeMillis() += 100;
+  M5.Touch.pressed = true;
+  controller.update();
+  TEST_ASSERT_TRUE(M5.Speaker.queued.empty()); // Rebuffer below 200 ms.
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::SPEAKING), static_cast<int>(displayed));
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  TEST_ASSERT_TRUE(replyAudio->finishQueuedPlayback());
+  acknowledgeReply(true, "tail");
+  controller.update(); // Drain the available short tail after response.done.
+  TEST_ASSERT_FALSE(M5.Speaker.queued.empty());
+  drainSpeaker(controller);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, Serial.output.find("Assistant: tail\n"));
+}
+
+void test_reply_allocation_failure_is_one_diagnostic_and_next_tap_can_retry()
+{
+  RobotController controller;
+  controller.begin();
+  fakeHeap().fail = true;
+  M5.Touch.pressed = true;
+  controller.update();
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  TEST_ASSERT_FALSE(M5.Speaker.running);
+  const auto diagnostic = Serial.output;
+  controller.update();
+  TEST_ASSERT_EQUAL_STRING(diagnostic.c_str(), Serial.output.c_str());
+  fakeHeap().fail = false;
+  M5.Touch.pressed = true;
+  controller.update();
+  gatewayReady = true;
+  controller.update();
+  TEST_ASSERT_TRUE(M5.Mic.running);
+}
+
 int main()
 {
   UNITY_BEGIN();
+  RUN_TEST(test_consecutive_audio_turns_wait_for_fresh_second_readiness_and_reuse_storage);
+  RUN_TEST(test_second_turn_late_readiness_waits_for_cleanup_then_fresh_tap_recovers);
+  RUN_TEST(test_brief_underrun_keeps_speaking_and_busy_taps_do_not_capture);
+  RUN_TEST(test_reply_allocation_failure_is_one_diagnostic_and_next_tap_can_retry);
+  RUN_TEST(test_thinking_deadline_gates_initial_speaker_admission_on_one_clock);
+  RUN_TEST(test_preparation_deadline_reports_its_phase_once_and_rejects_late_readiness);
+  RUN_TEST(test_transport_timeout_keeps_its_worker_diagnostic);
+  RUN_TEST(test_reply_face_waits_for_both_cleanup_and_dma_drain_then_logs_once);
+  RUN_TEST(test_network_or_speaker_failure_stops_once_and_recovery_waits_for_ack);
+  RUN_TEST(test_legacy_transcript_is_serial_only_and_optional_reply_text_is_not_required);
   RUN_TEST(test_listening_and_watchdog_follow_successful_mic_start_and_attachment);
   RUN_TEST(test_microphone_and_attachment_failures_never_display_listening);
   return UNITY_END();

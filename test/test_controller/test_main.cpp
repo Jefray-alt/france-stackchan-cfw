@@ -168,12 +168,12 @@ void test_transcription_wait_survives_capture_watchdog()
   assertState(RobotState::IDLE);
 }
 
-void test_playback_status_does_not_enter_speaking()
+void test_playback_status_enters_speaking_before_terminal_result()
 {
   enterThinking(100);
-  TEST_ASSERT_FALSE(tick(false, 2101, audio(AudioStatus::PLAYING)));
-  TEST_ASSERT_FALSE(tick(false, 2102, audio(AudioStatus::COMPLETE)));
-  assertState(RobotState::THINKING);
+  TEST_ASSERT_TRUE(tick(false, 2101, audio(AudioStatus::PLAYING)));
+  TEST_ASSERT_FALSE(tick(true, 2102, audio(AudioStatus::PLAYING)));
+  assertState(RobotState::SPEAKING);
   assertNoActions();
 }
 
@@ -242,7 +242,7 @@ void test_request_watchdog_has_its_own_boundary_and_rollover()
     TEST_ASSERT_TRUE(tick(true, submittedAt + 30000,
         result(machine.requestId(), ResultStatus::TRANSCRIPT)));
     assertState(RobotState::IDLE);
-    assertFailure(Failure::TRANSCRIPTION_TIMED_OUT);
+    assertFailure(Failure::REPLY_START_TIMED_OUT);
     assertNoActions(); // A simultaneous result cannot win at the deadline.
     TEST_ASSERT_FALSE(tick(false, submittedAt + 30001, pending));
     TEST_ASSERT_FALSE(machine.didFail());
@@ -294,7 +294,7 @@ void test_timeout_holds_admission_until_ack_and_discards_late_transcript()
   // Even a readiness snapshot saying ready cannot overrule buffer ownership.
   pending.transcriptionReady = true;
   TEST_ASSERT_TRUE(tick(false, 32100, pending));
-  assertFailure(Failure::TRANSCRIPTION_TIMED_OUT);
+  assertFailure(Failure::REPLY_START_TIMED_OUT);
   TEST_ASSERT_FALSE(tick(true, 32101, pending));
   TEST_ASSERT_FALSE(machine.didFail());
   assertNoActions();
@@ -591,7 +591,7 @@ void test_preparation_timeout_or_worker_failure_reports_once_and_blocks_until_ac
     pending.sessionReady = true; // A failure/deadline takes precedence over readiness.
     const uint32_t endedAt = timeout ? 10100 : 200;
     TEST_ASSERT_FALSE(machine.update(true, endedAt, pending));
-    assertFailure(timeout ? Failure::TRANSCRIPTION_TIMED_OUT : Failure::TRANSCRIPTION_FAILED);
+    assertFailure(timeout ? Failure::PREPARATION_TIMED_OUT : Failure::TRANSCRIPTION_FAILED);
     assertState(RobotState::IDLE);
     TEST_ASSERT_FALSE(machine.actions().startRecording);
     pending.resultStatus = ResultStatus::NONE;
@@ -608,9 +608,90 @@ void test_preparation_timeout_or_worker_failure_reports_once_and_blocks_until_ac
   }
 }
 
+void test_speaking_waits_for_active_done_release_and_drain_without_total_limit()
+{
+  for (uint32_t start : {100u, 0xfffff000u})
+  {
+    const auto id = enterThinking(start);
+    TEST_ASSERT_TRUE(tick(true, start + 2100, audio(AudioStatus::PLAYING)));
+    assertState(RobotState::SPEAKING);
+    for (uint32_t elapsed : {30000u, 60000u, 71000u})
+    {
+      TEST_ASSERT_FALSE(tick(true, start + elapsed, audio(AudioStatus::PLAYING)));
+      assertNoActions();
+      TEST_ASSERT_FALSE(machine.didFail());
+    }
+    Inputs done = result(id, ResultStatus::AUDIO);
+    done.audioStatus = AudioStatus::PLAYING;
+    TEST_ASSERT_FALSE(tick(true, start + 72000, done));
+    assertState(RobotState::SPEAKING);
+    done.audioStatus = AudioStatus::COMPLETE;
+    done.requestPending = true;
+    TEST_ASSERT_FALSE(tick(true, start + 72001, done));
+    assertNoActions();
+    done.requestPending = false;
+    done.resultRequestId = id - 1;
+    TEST_ASSERT_FALSE(tick(true, start + 72002, done));
+    assertNoActions();
+    done.resultRequestId = id;
+    TEST_ASSERT_TRUE(tick(true, start + 72003, done));
+    assertCompletion(Completion::AUDIO);
+    assertState(RobotState::IDLE);
+    TEST_ASSERT_FALSE(tick(true, start + 72004, done));
+    assertNoActions();
+    TEST_ASSERT_TRUE(tick(true, start + 72005));
+    TEST_ASSERT_NOT_EQUAL(id, machine.requestId());
+  }
+}
+
+void test_short_audio_result_waits_for_playback_and_failures_report_once()
+{
+  const auto id = enterThinking(100);
+  auto done = result(id, ResultStatus::AUDIO);
+  done.audioStatus = AudioStatus::RECORDED;
+  TEST_ASSERT_FALSE(tick(true, 2200, done));
+  assertState(RobotState::THINKING);
+  done.audioStatus = AudioStatus::PLAYING;
+  TEST_ASSERT_TRUE(tick(true, 2201, done));
+  done.audioStatus = AudioStatus::COMPLETE;
+  TEST_ASSERT_TRUE(tick(true, 2202, done));
+  assertCompletion(Completion::AUDIO);
+  for (bool driver : {false, true})
+  {
+    const auto next = enterThinking(5000);
+    TEST_ASSERT_TRUE(tick(false, 7100, audio(AudioStatus::PLAYING)));
+    auto failed = result(next, driver ? ResultStatus::NONE : ResultStatus::FAILED);
+    failed.audioStatus = driver ? AudioStatus::FAILED : AudioStatus::PLAYING;
+    failed.requestPending = true;
+    TEST_ASSERT_TRUE(tick(true, 7200, failed));
+    assertFailure(driver ? Failure::PLAYBACK_FAILED : Failure::TRANSCRIPTION_FAILED);
+    assertState(RobotState::IDLE);
+    TEST_ASSERT_FALSE(tick(true, 7201, failed));
+    TEST_ASSERT_FALSE(machine.didFail());
+    assertNoActions();
+  }
+  enterThinking(10000);
+  TEST_ASSERT_TRUE(tick(false, 12100, audio(AudioStatus::FAILED)));
+  assertFailure(Failure::PLAYBACK_FAILED);
+}
+
+void test_thinking_deadline_wins_over_late_playback_at_boundary()
+{
+  for (uint32_t wait : {29999u, 30000u})
+  {
+    enterThinking(100);
+    TEST_ASSERT_TRUE(tick(true, 2100 + wait, audio(AudioStatus::PLAYING)));
+    assertState(wait == 30000 ? RobotState::IDLE : RobotState::SPEAKING);
+    assertFailure(wait == 30000 ? Failure::REPLY_START_TIMED_OUT : Failure::NONE);
+  }
+}
+
 int main()
 {
   UNITY_BEGIN();
+  RUN_TEST(test_speaking_waits_for_active_done_release_and_drain_without_total_limit);
+  RUN_TEST(test_short_audio_result_waits_for_playback_and_failures_report_once);
+  RUN_TEST(test_thinking_deadline_wins_over_late_playback_at_boundary);
   RUN_TEST(test_tap_waits_idle_for_gateway_before_starting_microphone);
   RUN_TEST(test_preparation_ignores_busy_taps_starts_watchdog_after_attachment);
   RUN_TEST(test_preparation_timeout_or_worker_failure_reports_once_and_blocks_until_ack);
@@ -622,7 +703,7 @@ int main()
   RUN_TEST(test_busy_presses_and_held_touches_do_not_queue_actions);
   RUN_TEST(test_ten_cycles_capture_submit_and_complete_once);
   RUN_TEST(test_transcription_wait_survives_capture_watchdog);
-  RUN_TEST(test_playback_status_does_not_enter_speaking);
+  RUN_TEST(test_playback_status_enters_speaking_before_terminal_result);
   RUN_TEST(test_capture_watchdog_boundary_and_rollover_allow_finalized_clip);
   RUN_TEST(test_capture_no_speech_returns_idle_once_without_finalizing_stream_and_allows_retry);
   RUN_TEST(test_request_watchdog_has_its_own_boundary_and_rollover);

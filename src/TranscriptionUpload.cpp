@@ -1,5 +1,6 @@
 #include "TranscriptionUpload.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -146,6 +147,10 @@ TranscriptionUpload::TranscriptionUpload(RobotAudio& audio,
 
 void TranscriptionUpload::finish(Error error)
 {
+  if (error != Error::NONE)
+  {
+    audio.cancelQueuedPlayback();
+  }
   currentError = error;
   complete = true;
 }
@@ -262,7 +267,8 @@ void TranscriptionUpload::voiceEvent(uint32_t now)
       session.ready.store(true, std::memory_order_release);
       break;
     case VoiceStatus::TRANSCRIPT:
-      if (phase == Phase::RESULT && textStartedInResult)
+      if (phase == Phase::RESULT && dataStartedInResult && !replyPcm && !oddSample
+          && !assistantReceived)
       {
         const uint8_t normal[] = {0x03, 0xe8}; // Normal closure, RFC6455 code 1000.
         beginClose(Error::NONE, normal, sizeof(normal));
@@ -270,6 +276,31 @@ void TranscriptionUpload::voiceEvent(uint32_t now)
       else
       {
         finish(Error::MALFORMED_RESPONSE);
+      }
+      break;
+    case VoiceStatus::ASSISTANT_TRANSCRIPT:
+      if (phase != Phase::RESULT || !dataStartedInResult || assistantReceived)
+      {
+        finish(Error::MALFORMED_RESPONSE);
+        break;
+      }
+      assistantReceived = true;
+      replyProgress = true;
+      lastReplyProgress = now;
+      break;
+    case VoiceStatus::RESPONSE_DONE:
+      if (phase != Phase::RESULT || !dataStartedInResult || !replyPcm || oddSample)
+      {
+        finish(Error::MALFORMED_RESPONSE);
+      }
+      else if (!audio.finishQueuedPlayback())
+      {
+        finish(Error::CANCELLED);
+      }
+      else
+      {
+        const uint8_t normal[] = {0x03, 0xe8};
+        beginClose(Error::NONE, normal, sizeof(normal));
       }
       break;
     case VoiceStatus::GATEWAY_ERROR:
@@ -290,7 +321,7 @@ void TranscriptionUpload::voiceEvent(uint32_t now)
         // An unrelated complete event is not first transcript data. Restore the
         // original stop-based deadline without granting another 25 seconds.
         resultData = false;
-        if (static_cast<uint32_t>(now - responseStartedAt) >= 25000)
+        if (!replyProgress && static_cast<uint32_t>(now - responseStartedAt) >= 25000)
         {
           finish(Error::TIMED_OUT);
         }
@@ -303,13 +334,16 @@ void TranscriptionUpload::voiceEvent(uint32_t now)
 
 void TranscriptionUpload::endFrame(uint32_t now)
 {
-  if (opcode == 1 || opcode == 0)
+  if (opcode <= 2)
   {
     if (frameFinal)
     {
-      parser.feed(nullptr, 0, true);
-      fragmented = false;
-      voiceEvent(now);
+      if (messageOpcode == 1)
+      {
+        parser.feed(nullptr, 0, true);
+        voiceEvent(now);
+      }
+      messageOpcode = 0;
     }
   }
   else if (opcode == 9)
@@ -374,11 +408,11 @@ void TranscriptionUpload::receiveByte(uint8_t byte, uint32_t now)
   lastReadProgress = now;
   if (frameHeaderLength < frameHeaderNeeded)
   {
-    if (frameHeaderLength == 0 && (byte & 15) == 1)
+    if (frameHeaderLength == 0 && ((byte & 15) == 1 || (byte & 15) == 2))
     {
       // Latch arrival phase at the first header byte, even when a length byte
       // arrives only after the final outbound stop frame has completed.
-      textStartedInResult = phase == Phase::RESULT;
+      dataStartedInResult = phase == Phase::RESULT;
     }
     frameHeader[frameHeaderLength++] = byte;
     if (frameHeaderLength == 2)
@@ -386,21 +420,29 @@ void TranscriptionUpload::receiveByte(uint8_t byte, uint32_t now)
       frameFinal = (frameHeader[0] & 0x80) != 0;
       opcode = frameHeader[0] & 15;
       const unsigned size = frameHeader[1] & 127;
-      if ((frameHeader[0] & 0x70) || (frameHeader[1] & 0x80) || size == 127
-          || (opcode != 0 && opcode != 1 && opcode != 8 && opcode != 9 && opcode != 10)
-          || (opcode >= 8 && (!frameFinal || size > 125)) || (opcode == 0 && !fragmented)
-          || (opcode == 1 && fragmented))
+      if ((frameHeader[0] & 0x70) || (frameHeader[1] & 0x80)
+          || (opcode != 0 && opcode != 1 && opcode != 2 && opcode != 8 && opcode != 9 && opcode != 10)
+          || (opcode >= 8 && (!frameFinal || size > 125)) || (opcode == 0 && !messageOpcode)
+          || ((opcode == 1 || opcode == 2) && messageOpcode))
       {
         finish(Error::MALFORMED_RESPONSE);
         return;
       }
-      if (opcode == 1)
+      if (opcode == 1 || opcode == 2)
       {
-        parser.reset();
-        lastTextProgress = now;
-        fragmented = !frameFinal;
+        messageOpcode = opcode;
+        if (opcode == 1)
+        {
+          parser.reset(true);
+          lastTextProgress = now;
+        }
+        else if (phase != Phase::RESULT || !dataStartedInResult)
+        {
+          finish(Error::MALFORMED_RESPONSE);
+          return;
+        }
       }
-      frameHeaderNeeded = size == 126 ? 4 : 2;
+      frameHeaderNeeded = size == 127 ? 10 : size == 126 ? 4 : 2;
       if (frameHeaderNeeded == 2)
       {
         payloadRemaining = size;
@@ -409,19 +451,19 @@ void TranscriptionUpload::receiveByte(uint8_t byte, uint32_t now)
     }
     if (frameHeaderLength == frameHeaderNeeded)
     {
-      if (frameHeaderNeeded == 4)
+      if (frameHeaderNeeded > 2)
       {
-        payloadRemaining = (frameHeader[2] << 8) | frameHeader[3];
-        if (payloadRemaining < 126)
+        payloadRemaining = 0;
+        for (size_t i = 2; i < frameHeaderNeeded; ++i)
+        {
+          payloadRemaining = (payloadRemaining << 8) | frameHeader[i];
+        }
+        if ((frameHeaderNeeded == 4 && payloadRemaining < 126)
+            || (frameHeaderNeeded == 10 && (payloadRemaining < 65536 || (frameHeader[2] & 0x80))))
         {
           finish(Error::MALFORMED_RESPONSE);
           return;
         }
-      }
-      if (payloadRemaining > TranscriptionProtocol::kMaxVoiceMessageBytes)
-      {
-        finish(Error::RESPONSE_TOO_LARGE);
-        return;
       }
       if (!payloadRemaining)
       {
@@ -430,10 +472,10 @@ void TranscriptionUpload::receiveByte(uint8_t byte, uint32_t now)
     }
     return;
   }
-  if (opcode <= 1)
+  if (opcode <= 2 && messageOpcode == 1)
   {
     lastTextProgress = now;
-    if (phase == Phase::RESULT && textStartedInResult)
+    if (phase == Phase::RESULT && dataStartedInResult)
     {
       resultData = true;
     }
@@ -453,18 +495,42 @@ void TranscriptionUpload::receiveByte(uint8_t byte, uint32_t now)
   }
 }
 
+bool TranscriptionUpload::binaryPayload() const
+{
+  return phase != Phase::UPGRADE && frameHeaderLength == frameHeaderNeeded
+      && payloadRemaining && opcode <= 2 && messageOpcode == 2;
+}
+
+bool TranscriptionUpload::cancelled() const
+{
+  return session.cancelled.load(std::memory_order_acquire) || audio.playbackCancelled()
+      || (session.attached.load(std::memory_order_acquire)
+          && audio.streamStatus() == RobotAudio::StreamStatus::CANCELLED);
+}
+
 bool TranscriptionUpload::receive(
     uint32_t now, Io& io, size_t& remainingBytes, unsigned& remainingReads)
 {
-  uint8_t incoming[256];
+  uint8_t incoming[1024];
   while (remainingBytes && remainingReads && !complete && phase != Phase::CLOSING)
   {
-    const size_t capacity = remainingBytes < sizeof(incoming) ? remainingBytes : sizeof(incoming);
+    size_t capacity = std::min(remainingBytes, sizeof(incoming));
+    if (phase == Phase::RESULT)
+    {
+      // Reserve for the whole bounded read, even when its headers are not yet
+      // known. At most every byte plus the retained half-sample can become PCM.
+      // Parsing coalesced tiny messages then needs no extra socket calls.
+      const size_t writable = audio.playbackWritableBytes();
+      if (!writable)
+      {
+        readsPaused = true;
+        return false;
+      }
+      capacity = std::min(capacity, writable - (oddSample ? 1 : 0));
+    }
     const int count = io.read(incoming, capacity);
     // Cancellation delivered during a read wins over its returned bytes/EOF.
-    if (session.cancelled.load(std::memory_order_acquire)
-        || (session.attached.load(std::memory_order_acquire)
-            && audio.streamStatus() == RobotAudio::StreamStatus::CANCELLED))
+    if (cancelled())
     {
       finish(Error::CANCELLED);
       return false;
@@ -473,9 +539,51 @@ bool TranscriptionUpload::receive(
     if (count > 0 && static_cast<size_t>(count) <= capacity)
     {
       remainingBytes -= count;
-      for (int i = 0; i < count && !complete && phase != Phase::CLOSING; ++i)
+      size_t offset = 0;
+      while (offset < static_cast<size_t>(count) && !complete && phase != Phase::CLOSING)
       {
-        receiveByte(incoming[i], now);
+        if (!binaryPayload())
+        {
+          receiveByte(incoming[offset++], now);
+          continue;
+        }
+        const size_t bytes = static_cast<size_t>(
+            std::min<uint64_t>(count - offset, payloadRemaining));
+        const size_t end = offset + bytes;
+        if (oddSample)
+        {
+          const uint8_t sample[] = {sampleByte, incoming[offset++]};
+          if (audio.writePlaybackPcm(sample, sizeof(sample)) != sizeof(sample))
+          {
+            finish(Error::CANCELLED);
+            return false;
+          }
+          oddSample = false;
+          replyPcm = true;
+        }
+        const size_t even = (end - offset) & ~size_t(1);
+        if (even)
+        {
+          if (audio.writePlaybackPcm(incoming + offset, even) != even)
+          {
+            finish(Error::CANCELLED);
+            return false;
+          }
+          replyPcm = true;
+          offset += even;
+        }
+        if (offset < end)
+        {
+          sampleByte = incoming[offset++];
+          oddSample = true;
+        }
+        replyProgress = true;
+        lastReplyProgress = lastReadProgress = now;
+        payloadRemaining -= bytes;
+        if (!payloadRemaining)
+        {
+          endFrame(now);
+        }
       }
     }
     else if (count == -1)
@@ -487,6 +595,7 @@ bool TranscriptionUpload::receive(
       finish(Error::IO_FAILED);
     }
   }
+  readsPaused = phase == Phase::RESULT && audio.playbackWritableBytes() == 0;
   return false;
 }
 
@@ -527,9 +636,7 @@ void TranscriptionUpload::update(uint32_t now, Io& io)
   {
     return;
   }
-  if (session.cancelled.load(std::memory_order_acquire)
-      || (session.attached.load(std::memory_order_acquire)
-          && audio.streamStatus() == RobotAudio::StreamStatus::CANCELLED))
+  if (cancelled())
   {
     finish(phase == Phase::CLOSING ? closingError : Error::CANCELLED);
     return;
@@ -540,21 +647,36 @@ void TranscriptionUpload::update(uint32_t now, Io& io)
     writeStartedAt = now;
     writeClockStarted = true;
   }
+  // A previous full-ring pause is deliberate, including the interval until
+  // this poll observes capacity again. The speaker has its own progress clock.
+  if (readsPaused)
+  {
+    const uint32_t paused = now - lastUpdateAt;
+    lastReadProgress += paused;
+    lastTextProgress += paused;
+    lastReplyProgress += paused;
+  }
+  lastUpdateAt = now;
+  readsPaused = phase == Phase::RESULT && audio.playbackWritableBytes() == 0;
   if (((phase == Phase::UPGRADE || phase == Phase::READY)
           && static_cast<uint32_t>(now - acceptedAt) >= 10000)
       || (outgoingLength && static_cast<uint32_t>(now - writeStartedAt) >= 5000)
-      || (frameHeaderLength && static_cast<uint32_t>(now - lastReadProgress) >= 5000)
-      || (fragmented && static_cast<uint32_t>(now - lastTextProgress) >= 5000)
-      || (phase == Phase::RESULT
-          && static_cast<uint32_t>(now - (resultData ? lastTextProgress : responseStartedAt))
-                 >= (resultData ? 5000u : 25000u)))
+      || (!readsPaused && frameHeaderLength
+          && static_cast<uint32_t>(now - lastReadProgress) >= 5000)
+      || (!readsPaused && messageOpcode == 1
+          && static_cast<uint32_t>(now - lastTextProgress) >= 5000)
+      || (phase == Phase::RESULT && !readsPaused
+          && (replyProgress
+              ? static_cast<uint32_t>(now - lastReplyProgress) >= 5000
+              : static_cast<uint32_t>(now - (resultData ? lastTextProgress : responseStartedAt))
+                  >= (resultData ? 5000u : 25000u))))
   {
     finish(phase == Phase::CLOSING ? closingError : Error::TIMED_OUT);
     return;
   }
-  // Share one finite receive budget across the initial read and the stop gate.
-  // A full budget never proves that all already-readable input was observed.
-  size_t receiveBytes = 256;
+  // Result polls permit >48 kB/s at the worker's 10 ms cadence. Capture/stop
+  // retains its shared smaller drain budget and observed would-block boundary.
+  size_t receiveBytes = phase == Phase::RESULT ? 8192 : 256;
   unsigned receiveCalls = 16;
   if (phase != Phase::CLOSING)
   {
@@ -567,9 +689,7 @@ void TranscriptionUpload::update(uint32_t now, Io& io)
   // A fixed poll budget keeps this adapter cooperative, even on a fast socket.
   for (unsigned step = 0; step < 16 && !complete; ++step)
   {
-    if (session.cancelled.load(std::memory_order_acquire)
-        || (session.attached.load(std::memory_order_acquire)
-            && audio.streamStatus() == RobotAudio::StreamStatus::CANCELLED))
+    if (cancelled())
     {
       finish(phase == Phase::CLOSING ? closingError : Error::CANCELLED);
       return;
@@ -634,9 +754,7 @@ void TranscriptionUpload::update(uint32_t now, Io& io)
     }
     // Reads and masking may have yielded to main-task cancellation. Recheck at
     // the write boundary, including every partial audio.stop retry after drain.
-    if (session.cancelled.load(std::memory_order_acquire)
-        || (session.attached.load(std::memory_order_acquire)
-            && audio.streamStatus() == RobotAudio::StreamStatus::CANCELLED))
+    if (cancelled())
     {
       finish(phase == Phase::CLOSING ? closingError : Error::CANCELLED);
       return;

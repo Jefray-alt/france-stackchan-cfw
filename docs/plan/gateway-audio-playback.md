@@ -1,7 +1,8 @@
 # Play gateway voice replies on CoreS3
 
-**Status.** Approved on 2026-12-02. T1 is implemented and independently reviewed.
-T2 is pending implementation.
+**Status.** Approved on 2026-12-02. T1 is committed and independently reviewed.
+T2 passed independent review after the requested retry. CoreS3 runtime
+verification remains pending.
 
 **Outcome.** Tap StackChan, speak when the listening face appears, and hear the
 gateway's reply through the built-in CoreS3 speaker as the audio arrives. The
@@ -58,9 +59,14 @@ finishes.
   text cannot hold a stalled audio stream open. On a brief underrun, rebuffer
   and resume in order, or drain the available tail when `response.done` arrives.
 - Keep the assistant transcript optional for playback and log it once as
-  `Assistant:` when present, within fixed text limits. Continue accepting the
-  earlier gateway's terminal `transcript` as a Serial-only result. Keep local
-  no-speech handling and ignore busy taps through capture, playback and cleanup.
+  `Assistant:` when present, within fixed text limits. Omit overlong assistant
+  text so its logging bound does not cap playable reply duration. Oversized raw
+  events use a bounded streaming discard for the pinned gateway's canonical
+  type-first `assistant.transcript` shape, with incremental string and UTF-8
+  validation. Ordinary bounded events retain general field-order parsing.
+  Continue accepting the earlier gateway's terminal `transcript` as a
+  Serial-only result with its existing text limits. Keep local no-speech
+  handling and ignore busy taps through capture, playback and cleanup.
 - Reuse `RobotAudio` speaker startup and DMA drain at the reply's 24 kHz sample
   rate. Start only after the microphone has finished. Queue fixed-size PCM
   blocks when a speaker slot is available and reuse each block after
@@ -165,17 +171,112 @@ a longer fixture, busy touches, failure recovery and sleep/wake with blinking.
 
 **Proposed commit.** `feat(voice): stream gateway replies to the speaker`
 
-**Status and evidence.** Pending implementation. The current gateway already sends
-binary PCM in successive WebSocket messages.
+**Status and evidence.** In progress from T1 commit `3041088`. The developer
+runs `gpt-6.1-sol` with `xhigh` reasoning because framing, flow control and
+controller completion cross the worker and audio lifecycle. Independent review
+will use `gpt-6.1-sol` with `xhigh` reasoning to inspect those same lifecycle
+and protocol requirements. The current gateway already sends binary PCM in
+successive WebSocket messages.
+
+- Gateway contract cross-check. In a temporary checkout of pinned gateway
+  `9915cd74b0e347e6be821bd8a80a7c678f8057bc`, Node v24.22.3
+  `npm ci --ignore-scripts --no-audit --no-fund && npm test` exited 0 with
+  7/7 gateway tests passing. This includes actual WebSocket forwarding of
+  binary audio and `assistant.transcript` / `response.done` with a fake upstream.
+  This validates the contract fixture independently of firmware and live
+  upstream generation.
+- RED. `/Users/france/.platformio/penv/bin/pio test -e native -f test_stream
+  -f test_controller -f test_transcription` exited 1 before production edits.
+  Three new behavior assertions fail against the current firmware: a binary
+  PCM reply is rejected, `PLAYING` never enters `SPEAKING`, and
+  `assistant.transcript` produces no decoded text. Existing cases passed.
+  The native runner also emitted two signal-error pseudo-cases after failed
+  assertions. Evidence is in `/tmp/stackchan-t2-red.log`.
+- Additional assertion RED checks reproduced optional-text rejection, a
+  timely speaker admission followed by an inconsistent newer deadline clock,
+  and insufficient throughput for many tiny audio messages. Corrections keep
+  optional text bounded, share the admission clock and coalesce bounded reads
+  after reserving capacity for PCM and a possible pending sample byte.
+- GREEN. `/Users/france/.platformio/penv/bin/pio test -e native` exited 0,
+  106/106 cases. Tests include 70 seconds / 3,360,000 PCM bytes in one legal
+  64-bit WebSocket frame, six seconds of full-ring read pause, exact sample
+  order through fragments/wrap, tiny-message throughput, oversized optional
+  transcript validation, rollover and deadline boundaries, and lifecycle
+  cleanup/drain/failure recovery.
+- Configured `/Users/france/.platformio/penv/bin/pio run -e m5stack-cores3`
+  exited 0, RAM 67,332/327,680 and flash 1,115,671/6,553,600 bytes. A clean
+  tracked-source copy without the ignored configuration also built, RAM
+  34,852/327,680 and flash 617,703/6,553,600 bytes. The configured ELF contains
+  the real worker exchange and perform implementations.
+- `git diff --check` and local documentation path checks exited 0. Candidate
+  frozen for independent review round 1. Review artifacts and full evidence
+  are in `/tmp/stackchan-t2-review/` in the development environment.
+- Independent review round 1 requested changes. A retained half-sample
+  followed by a legacy transcript could incorrectly complete as a text-only
+  result. The reviewer reproduced that path against frozen production objects.
+  The developer is rejecting legacy completion after any received PCM bytes
+  and adding a focused regression. The reviewer independently passed all
+  106 native cases, the configured build, frozen hashes and documentation checks.
+- Retry record (2026-12-02). The previous coordinator stopped after a usage
+  limit before the correction was complete. The user requested another attempt
+  and reported `TRANSCRIPTION_TIMED_OUT`. The previous workers are unavailable
+  in the resumed session. A fresh developer and reviewer pair resumes the
+  same T2 candidate on `main`, carrying the half-sample finding forward. The
+  explicit retry starts a new three-round review budget under the workflow.
+  Investigate the reported timeout within the approved timing contract and
+  record reproducible findings separately from unverified device symptoms.
+  Distinguish the 10-second session preparation timeout and 30-second initial
+  playback timeout in controller diagnostics while retaining the limits. The
+  transport's separate progress timeout remains identifiable in its diagnostic.
+- Live gateway probe during retry. From the development Mac, the configured
+  gateway returned HTTP health 200 and sent `audio.ready` after 2,170 ms in a
+  readiness probe. A separate paced synthetic speech turn reached readiness
+  after 1,216 ms, first PCM after 1,361 ms from `audio.stop`, and
+  `response.done` after 1,519 ms from stop. It returned 750 ms of valid PCM
+  and an assistant transcript. This exercises the real configured gateway and
+  upstream. It provides no CoreS3 speaker or Wi-Fi timing evidence, and the
+  device timeout remains unconfirmed without its Serial state history.
+- Consecutive gateway turns during retry. Two new WebSocket sessions opened
+  immediately after normal close both succeeded from the Mac. Turn 1 reached
+  readiness in 1,873 ms, first PCM 1,368 ms after stop, and done in 1,492 ms.
+  Turn 2 reached readiness in 1,152 ms, first PCM in 1,523 ms, and done in
+  1,529 ms. Both closed with code 1000. The user's observed second-tap timeout
+  occurred before the listening face, which identifies session preparation
+  as the device stage requiring further evidence.
+- Retry correction evidence. The incomplete-sample legacy-completion test
+  failed before the guard changed, then passed with the 38 stream cases.
+  Distinct controller timeout messages were also demonstrated failing before
+  implementation. The diagnostics now identify session preparation at 10
+  seconds and reply playback admission at 30 seconds.
+- Consecutive-turn lifecycle checks cover two complete audio replies, fresh
+  readiness per tap, readiness after 9,999 ms, both worker/drain completion
+  orders and fixed ring allocations. Readiness at 10,000 ms times out,
+  late/busy taps remain blocked until acknowledgment, and a subsequent fresh
+  tap completes another audio reply. These checks found no second-session
+  reset defect in the current production draft.
+- Retry GREEN. The complete native suite passed 111/111. The configured
+  CoreS3 build exited 0 with RAM 67,332/327,680 and flash
+  1,115,791/6,553,600 bytes. Whitespace and 15 local documentation links pass.
+  The candidate is freezing for resumed independent review round 1.
+- Resumed independent review round 1 passed. The reviewer independently reran
+  111/111 native tests, the configured CoreS3 build, whitespace and 15 local
+  documentation links. All 15 frozen candidate hashes and the patch hash
+  matched. The half-sample legacy-completion defect is resolved. The reported
+  second-tap timeout remains unverified on CoreS3 and is not claimed fixed.
 
 ## Review and validation
 
 - After approval, route T1 and T2 through the configured implementer and
   independently review and commit each task before advancing. Record failing
   and passing checks, review verdicts and hardware evidence here.
-- T1 native and firmware build checks are recorded above. Hardware verification
-  and T2 integration checks remain pending.
+- T1 and T2 native, firmware build and independent review checks are recorded
+  above. CoreS3 hardware verification remains pending.
 
 ## Handoff
 
-- Implement T1 and T2 in order on `main` and commit each after review.
+- T1 and T2 implementation and independent review are complete on `main`.
+- T1 is committed as `3041088 feat(audio): add queued pcm playback`.
+- T2 is committed separately as `feat(voice): stream gateway replies to the speaker`.
+- The new diagnostics identify session preparation, initial reply playback
+  and transport timeout stages. Consecutive CoreS3 turns and the reported
+  second-tap preparation timeout require physical runtime evidence.

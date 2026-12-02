@@ -192,7 +192,7 @@ void test_voice_both_decoded_and_fragment_aggregate_limits()
   parser.reset();
   assertVoiceStatus(VoiceStatus::TOO_LARGE,
       parser.feed(reinterpret_cast<const uint8_t*>(maximum.data()), maximum.size() + 1, false));
-  TEST_ASSERT_EQUAL_UINT(0, parser.messageLength());
+  TEST_ASSERT_LESS_OR_EQUAL_UINT(kMaxVoiceMessageBytes, parser.messageLength());
   parser.reset();
   assertVoiceStatus(VoiceStatus::MALFORMED, parser.feed(nullptr, 1, true));
   storage.checkGuards();
@@ -273,9 +273,97 @@ void test_voice_bounds_unknown_event_nesting_and_does_not_parse_a_second_message
   storage.checkGuards();
 }
 
+void test_assistant_transcript_decodes_optional_reply_text()
+{
+  VoiceStorage storage;
+  VoiceMessageParser parser(storage.message, storage.text);
+  voiceParse("{\"type\":\"assistant.transcript\",\"text\":\"reply\"}", parser);
+  TEST_ASSERT_EQUAL_UINT(5, parser.textLength());
+  TEST_ASSERT_EQUAL_STRING("reply", storage.text);
+  storage.checkGuards();
+}
+
+void test_reply_events_preserve_optional_text_and_validate_its_boundaries()
+{
+  VoiceStorage storage;
+  VoiceMessageParser parser(storage.message, storage.text);
+  const auto maximum = std::string(kMaxTranscriptBytes, 'x');
+  assertVoiceStatus(VoiceStatus::ASSISTANT_TRANSCRIPT,
+      voiceParse("{\"text\":\"" + maximum + "\",\"type\":\"assistant.transcript\"}", parser));
+  parser.reset(true);
+  assertVoiceStatus(VoiceStatus::IGNORED, voiceParse("{\"type\":\"future\"}", parser));
+  TEST_ASSERT_EQUAL_UINT(kMaxTranscriptBytes, parser.textLength());
+  parser.reset(true);
+  assertVoiceStatus(VoiceStatus::RESPONSE_DONE, voiceParse("{\"type\":\"response.done\"}", parser));
+  TEST_ASSERT_EQUAL_UINT(kMaxTranscriptBytes, parser.textLength());
+  TEST_ASSERT_EQUAL_MEMORY(maximum.data(), storage.text, maximum.size());
+  parser.reset();
+  TEST_ASSERT_EQUAL_UINT(0, parser.textLength());
+  assertVoiceStatus(VoiceStatus::ASSISTANT_TRANSCRIPT,
+      voiceParse("{\"type\":\"assistant.transcript\",\"text\":\"" + maximum + "x\"}", parser));
+  TEST_ASSERT_EQUAL_UINT(0, parser.textLength());
+  for (const auto* json : {"{\"type\":\"assistant.transcript\"}",
+      "{\"type\":\"assistant.transcript\",\"text\":1}",
+      "{\"type\":\"response.done\",\"type\":\"response.done\"}"})
+  {
+    parser.reset();
+    assertVoiceStatus(VoiceStatus::MALFORMED, voiceParse(json, parser));
+  }
+  storage.checkGuards();
+}
+
+void test_overlong_optional_assistant_text_does_not_limit_audio_reply()
+{
+  VoiceStorage storage;
+  VoiceMessageParser parser(storage.message, storage.text);
+  for (size_t length : {kMaxTranscriptBytes + 1, kMaxVoiceMessageBytes * 2, size_t(70000)})
+  {
+    parser.reset();
+    assertVoiceStatus(VoiceStatus::ASSISTANT_TRANSCRIPT,
+        voiceParse("{\"type\":\"assistant.transcript\",\"text\":\"" + std::string(length, 'x') + "\"}", parser, 127));
+    TEST_ASSERT_EQUAL_UINT(0, parser.textLength());
+    storage.checkGuards();
+  }
+}
+
+void test_discarded_assistant_text_still_validates_utf8_escapes_and_terminal_json()
+{
+  VoiceStorage storage;
+  VoiceMessageParser parser(storage.message, storage.text);
+  const std::string prefix = "{\"type\":\"assistant.transcript\",\"text\":\"" + std::string(kMaxVoiceMessageBytes, 'x');
+  for (const auto& tail : {std::string("\\ud83c\\udf0f é\\u0000\\n\"} "),
+      std::string("\\\"\\\\\\/\\b\\f\\r\\t\"}")})
+  {
+    parser.reset();
+    assertVoiceStatus(VoiceStatus::ASSISTANT_TRANSCRIPT, voiceParse(prefix + tail, parser));
+    TEST_ASSERT_EQUAL_UINT(0, parser.textLength());
+    TEST_ASSERT_EQUAL_UINT(kMaxVoiceMessageBytes, parser.messageLength());
+    storage.checkGuards();
+  }
+  for (const auto& tail : {std::string("\\q\"}"), std::string("\\ud800x\"}"),
+      std::string("\\udc00\"}"), std::string("\\ud800\\u0001\"}"), std::string("\\u00xz\"}"),
+      std::string("\n\"}"), std::string("\"}garbage"), std::string("\""), std::string("\",\"text\":\"duplicate\"}")})
+  {
+    parser.reset();
+    assertVoiceStatus(VoiceStatus::MALFORMED, voiceParse(prefix + tail, parser));
+    storage.checkGuards();
+  }
+  for (const auto& tail : {std::string("\x80\"}"), std::string("\xc0\x80\"}"),
+      std::string("\xed\xa0\x80\"}"), std::string("\xf4\x90\x80\x80\"}"), std::string("\xc3\"}")})
+  {
+    parser.reset();
+    assertVoiceStatus(VoiceStatus::INVALID_UTF8, voiceParse(prefix + tail, parser));
+    storage.checkGuards();
+  }
+}
+
 int main(int, char**)
 {
   UNITY_BEGIN();
+  RUN_TEST(test_discarded_assistant_text_still_validates_utf8_escapes_and_terminal_json);
+  RUN_TEST(test_overlong_optional_assistant_text_does_not_limit_audio_reply);
+  RUN_TEST(test_reply_events_preserve_optional_text_and_validate_its_boundaries);
+  RUN_TEST(test_assistant_transcript_decodes_optional_reply_text);
   RUN_TEST(test_voice_endpoint_requires_numeric_ipv4_and_exact_path);
   RUN_TEST(test_voice_readiness_error_and_unknown_events);
   RUN_TEST(test_voice_fragmentation_escaping_unicode_and_explicit_nul_length);

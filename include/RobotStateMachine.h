@@ -12,6 +12,7 @@ public:
   {
     NONE,
     TRANSCRIPT,
+    AUDIO,
     EMPTY,
     CANCELLED,
     FAILED
@@ -21,6 +22,7 @@ public:
   {
     NONE,
     TRANSCRIPT,
+    AUDIO,
     NO_SPEECH
   };
 
@@ -30,8 +32,10 @@ public:
     TRANSCRIPTION_UNAVAILABLE,
     CAPTURE_FAILED,
     CAPTURE_TIMED_OUT,
+    PLAYBACK_FAILED,
     TRANSCRIPTION_FAILED,
-    TRANSCRIPTION_TIMED_OUT
+    PREPARATION_TIMED_OUT,
+    REPLY_START_TIMED_OUT
   };
 
   struct Inputs
@@ -56,6 +60,10 @@ public:
 
   void begin(uint32_t now = 0);
   RobotState getState() const { return state; }
+  bool thinkingTimedOut(uint32_t now) const
+  {
+    return state == RobotState::THINKING && static_cast<uint32_t>(now - lastStateChange) >= 30000;
+  }
   bool update(bool wasPressed, uint32_t now, const Inputs& inputs);
   // Main acknowledges successful microphone startup and stream attachment.
   // Until this point the ready-triggered startRecording action keeps IDLE.

@@ -2,8 +2,10 @@
 
 Custom firmware for an M5Stack CoreS3, built with PlatformIO, the Arduino
 framework, and M5Unified. The current source implements a touch-driven face
-with idle, listening, thinking, and sleeping interaction states. An idle tap opens a fresh WebSocket to the StackChan voice gateway. Speak when
-the listening face appears; the returned final transcript appears once in Serial.
+with idle, listening, thinking, speaking, and sleeping interaction states. An idle
+tap opens a fresh WebSocket to the StackChan voice gateway. Speak when the
+listening face appears; its reply plays through the CoreS3 speaker as it arrives.
+Optional reply text appears once as `Assistant:` in Serial.
 The WebSocket path still needs CoreS3 and live upstream validation. Earlier local
 record/replay and HTTP transcription were user-validated on 2026-11-24; those
 observations do not validate this transport migration.
@@ -77,24 +79,34 @@ Startup prints `Robot initialized`; state transitions print
 `Robot state changed: <number>`. State numbers follow the declaration order
 in `include/RobotState.h`.
 
-### Tap to transcribe
+### Tap to talk
 
-Configure the [StackChan gateway](https://github.com/Jefray-alt/stackchan-http-gateway-node/tree/27b75ab7dbc7581b95579076ce833cb184310716/server)
+Configure the [StackChan gateway](https://github.com/Jefray-alt/stackchan-http-gateway-node/tree/9915cd74b0e347e6be821bd8a80a7c678f8057bc/server)
 and Wi-Fi as below. Tap while idle and wait for the listening face before
 speaking. The face remains idle and blinking while the worker opens a fresh
 WebSocket and waits for `audio.ready`, with a ten-second total preparation limit.
 It stays idle through microphone startup and ring attachment; only their success
-publishes listening and starts the microphone progress watchdog. Busy taps during preparation, capture, thinking and cleanup are ignored.
+publishes listening and starts the microphone progress watchdog. Busy taps during preparation, capture, thinking, playback and cleanup are ignored.
 
 Capture uses signed 16-bit little-endian mono PCM at 16 kHz. Start speaking within
 three seconds; three consecutive seconds of silence after activity ends capture.
 Shorter pauses keep it open. Each 20 ms frame is one 640-byte binary WebSocket
 message. Leading audio and the exact final silence frame arrive in order before
 one `{"type":"audio.stop"}` message. There is no firmware duration cap.
-The face changes to thinking at valid capture end. One final gateway transcript
-prints as `Transcript: <text>`, then the face returns idle.
+The face changes to thinking at valid capture end. The gateway sends its reply
+as signed 16-bit little-endian mono PCM at 24 kHz in variable-size binary
+messages. Playback starts after 200 ms of PCM, or at `response.done` for a shorter
+reply. The face shows speaking from the first speaker block through underrun,
+rebuffering and final DMA drain. It returns idle only after `response.done`,
+speaker completion and worker cleanup. Replies have no total duration cap.
+Master and playback channel volume are set to the maximum value, `255`, before
+each reply.
 
-A quiet tap, less than 120 ms of detected activity, or an empty transcript prints
+The optional `assistant.transcript` prints once as `Assistant: <text>` after
+successful playback. An older gateway's terminal `transcript` is still accepted
+as a Serial-only `Transcript: <text>` result.
+
+A quiet tap, less than 120 ms of detected activity, or an empty legacy transcript prints
 `No speech detected` once. Quiet/noise capture and local cancellation close the
 connection without `audio.stop`, so no upstream commit is requested. There is no
 automatic replay. The standalone `startRecording()`/`startPlayback()` API retains
@@ -106,25 +118,27 @@ of 300 PCM units, tuned above the reported CoreS3's measured room noise of
 Tune the thresholds in `include/RobotAudio.h` for the microphone and environment;
 the initial and trailing quiet windows remain three seconds.
 Steady noise can keep capture open and transcription can produce text from noise.
-AI replies and generated audio remain later work.
+
 
 After 30 seconds idle the face sleeps. A sleeping tap wakes to idle; the next
 distinct tap starts a session. Completion and failure refresh inactivity. A
 disconnected or unconfigured tap prints a diagnostic without recording.
 The one-second microphone progress watchdog starts only when capture starts and
 uses actual frame-completion time. A separate 30-second thinking deadline starts
-at valid capture end. Failures print one diagnostic and return idle. Late results
+at valid capture end and gates initial speaker admission. Once playback starts,
+network and speaker progress watchdogs replace that deadline. Failures print one
+diagnostic, stop playback and return idle. Late results
 are discarded, and a new distinct tap is required after worker cleanup.
 
 ### Gateway and local configuration
 
 This firmware requires the existing WebSocket gateway at pinned revision
-`27b75ab7dbc7581b95579076ce833cb184310716`, its internet connection, and an
+`9915cd74b0e347e6be821bd8a80a7c678f8057bc`, its internet connection, and an
 `OPENAI_API_KEY` on the gateway host. Follow its
-[server setup](https://github.com/Jefray-alt/stackchan-http-gateway-node/blob/27b75ab7dbc7581b95579076ce833cb184310716/server/README.md),
+[server setup](https://github.com/Jefray-alt/stackchan-http-gateway-node/blob/9915cd74b0e347e6be821bd8a80a7c678f8057bc/server/README.md),
 install its packages and set the key in the gateway environment before starting
 it. The voice endpoint is `/v1/voice`; the gateway resamples PCM to 24 kHz and uses
-OpenAI Realtime transcription. Permit inbound TCP on the selected gateway port.
+OpenAI Realtime for the voice reply. Permit inbound TCP on the selected gateway port.
 The bundled [HTTP Whisper backend](backend/README.md) remains a legacy test
 service and cannot serve this firmware's WebSocket sessions.
 
@@ -149,11 +163,22 @@ One persistent worker schedules Wi-Fi attempts every ten seconds. Socket I/O
 runs off the interaction loop using the existing nonblocking lwIP adapter; no
 additional WebSocket dependency is required. Connect, upgrade and readiness share
 the ten-second preparation deadline. Each outbound frame must finish within
-five seconds, including trickle writes. First result text data may arrive up to
-25 seconds after stop, within the controller's 30-second thinking limit. Partial
-frames/messages time out after five seconds without progress; pings cannot
-extend a stalled text message. A valid ignored event resumes the original
-25-second first-result wait. No redirects or automatic retries are performed.
+five seconds, including trickle writes. First relevant reply data may arrive up to
+25 seconds after stop, within the controller's 30-second thinking limit. Timely
+partial text retains its five-second progress window; an ignored event restores
+the original first-result deadline. After relevant reply data arrives, five
+seconds without PCM or accepted assistant text fails the stream. Pings and
+unrelated events cannot extend this clock. Deliberate socket-read pauses caused
+by a full playback ring are excluded; the speaker's separate five-second release
+watchdog detects a stalled consumer. Partial frames/messages have their own
+five-second progress limit. No redirects or automatic retries are performed.
+
+Serial distinguishes the controller deadlines: `Voice session preparation timed
+out (10 seconds)` means readiness did not complete before capture; `Reply timed
+out before playback (30 seconds)` means the first playback did not start while
+thinking. Both request cleanup before retry. A worker deadline reports
+`Transcription failed: transcription transport timed out` separately. The limits
+are unchanged; record the full message when diagnosing a slow turn.
 
 The capture ring contains 64 PSRAM frames: 40,960 PCM bytes or 1.28 seconds.
 Driver release precedes main-task classification and worker reading. The worker
@@ -164,10 +189,24 @@ currently readable input within a finite poll budget, deferring stop when that
 budget is exhausted. This prevents already-queued early results from crossing the
 stop boundary. A would-block read establishes the current observed boundary;
 later network arrivals cannot be globally ordered against local writes.
-Receive storage is bounded: upgrade headers
-1,024 bytes total/255 per line, assembled JSON 12,544 bytes, decoded transcript
-2,048 UTF-8 bytes. JSON storage is worker-owned outside its 6 KiB task stack.
-Explicit transcript length preserves embedded NUL in Serial output.
+The reply ring holds 65,536 PSRAM bytes (about 1.36 seconds). The worker reserves
+capacity before each PCM read and pauses when full; unread bytes remain in the
+socket. It resumes at the same byte when speaker callbacks release space.
+WebSocket continuation frames, 64-bit lengths and sample bytes split across
+reads or messages are handled incrementally. Each result poll reads at most
+8,192 bytes and makes at most 16 reads, giving throughput margin above the
+48,000 PCM bytes per second at the worker's 10 ms cadence.
+
+Other receive storage is bounded: upgrade headers 1,024 bytes total/255 per
+line, assembled JSON 12,544 bytes and decoded transcript 2,048 UTF-8 bytes.
+Optional assistant text beyond the decoded limit is omitted. For oversized raw
+JSON, the pinned gateway's canonical type-first `assistant.transcript` event is
+validated incrementally and discarded without limiting PCM playback; other
+oversized JSON remains an error. JSON and result storage live outside the
+worker's 6 KiB task stack. Explicit text length preserves embedded NUL in Serial
+output. A legacy transcript cannot complete a reply after any PCM sample byte.
+Empty PCM, an unmatched sample byte at `response.done`, malformed data,
+EOF or a gateway error fails the reply.
 
 The main task stops and joins the microphone on cancellation. A pending request
 exists independently of a ring borrow, including preparation failures. Admission
@@ -179,12 +218,18 @@ logical timeout.
 
 ### Verification
 
-The [WebSocket plan](docs/plan/websocket-transcription.md) records transport
-checks and pending live upstream/device validation. A build checks compilation
+The [audio playback plan](docs/plan/gateway-audio-playback.md) records current
+streaming reply checks and pending live upstream/device validation. The earlier
+[WebSocket plan](docs/plan/websocket-transcription.md) records capture transport
+checks. A build checks compilation
 and linking only. On authorized CoreS3 hardware, check delayed readiness,
-tap-to-listening latency, first PCM before capture ends, normal/quiet taps,
+tap-to-listening latency, capture upload before capture ends, normal/quiet taps,
 Wi-Fi recovery, stalls, overflow, repeated presses, sleep/wake and blink recovery.
-Measure ring high-water and free internal heap over repeated sessions.
+Measure capture/reply ring high-water and free internal heap over repeated
+sessions. Also check first PCM to audible playback, 24 kHz pitch, maximum volume,
+final words, a reply beyond 60 seconds, brief underrun, busy touches during drain
+and repeated successful turns after errors. Native tests and builds do not
+establish audible continuity or actual speaker volume.
 
 Run deterministic controller tests on the host (requires a C++ compiler):
 

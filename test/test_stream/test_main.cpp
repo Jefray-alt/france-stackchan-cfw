@@ -41,11 +41,19 @@ std::string ws(const std::string& body, unsigned opcode = 1, bool final = true)
   {
     out.push_back(body.size());
   }
-  else
+  else if (body.size() < 65536)
   {
     out.push_back(126);
     out.push_back(body.size() >> 8);
     out.push_back(body.size() & 255);
+  }
+  else
+  {
+    out.push_back(127);
+    for (int shift = 56; shift >= 0; shift -= 8)
+    {
+      out.push_back(static_cast<uint64_t>(body.size()) >> shift);
+    }
   }
   return out + body;
 }
@@ -57,6 +65,8 @@ struct SocketFixture : TranscriptionUpload::Io
   size_t budget = SIZE_MAX;
   size_t maxWrite = SIZE_MAX;
   size_t maxRead = SIZE_MAX;
+  unsigned readCalls = 0;
+  size_t readBytes = 0;
   bool disconnected = false;
   bool writeFailed = false;
   std::function<void()> onWrite;
@@ -86,6 +96,8 @@ struct SocketFixture : TranscriptionUpload::Io
   }
   int read(uint8_t* bytes, size_t count) override
   {
+    ++readCalls;
+    TEST_ASSERT_GREATER_THAN(0, count);
     if (incoming.empty())
     {
       const int result = disconnected ? 0 : -1;
@@ -98,6 +110,7 @@ struct SocketFixture : TranscriptionUpload::Io
     const size_t received = std::min(count, std::min(incoming.size(), maxRead));
     std::memcpy(bytes, incoming.data(), received);
     incoming.erase(0, received);
+    readBytes += received;
     if (onRead)
     {
       onRead(received);
@@ -137,6 +150,7 @@ struct Session
   }
   void prepare()
   {
+    TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
     poll();
     TEST_ASSERT_FALSE(upload.done());
     TEST_ASSERT_NOT_EQUAL(SIZE_MAX, socket.output.find("GET /v1/voice HTTP/1.1\r\n"));
@@ -188,6 +202,7 @@ struct Session
       RobotAudioTestAccess::acknowledge(audio);
     }
     borrowed = false;
+    audio.releasePlaybackProducer();
     audio.stop();
   }
 };
@@ -344,7 +359,7 @@ void test_seventy_seconds_streams_ordered_frames_and_exact_tail_before_stop()
     TEST_ASSERT_FALSE(session.upload.done());
   }
   TEST_ASSERT_EQUAL_UINT(40960, fakeHeap().bytes);
-  TEST_ASSERT_EQUAL_UINT(1, fakeHeap().allocations);
+  TEST_ASSERT_EQUAL_UINT(2, fakeHeap().allocations);
   session.frames(149, 0);
   M5.Mic.release(0);
   for (unsigned i = 0; i < 4; ++i)
@@ -618,7 +633,7 @@ void test_gateway_error_eof_malformed_frames_and_fragment_aggregate_are_bounded(
       {ws("ping", 9, false), Error::MALFORMED_RESPONSE},
       {std::string("\x81\x80", 2), Error::MALFORMED_RESPONSE},
       {std::string("\xc1\x00", 2), Error::MALFORMED_RESPONSE},
-      {std::string("\x81\x7f", 2), Error::MALFORMED_RESPONSE},
+      {std::string("\x81\x7f\x80\x00\x00\x00\x00\x01\x00\x00", 10), Error::MALFORMED_RESPONSE},
       {std::string("\x81\x7e\x00\x01x", 5), Error::MALFORMED_RESPONSE},
       {ws("x", 8), Error::MALFORMED_RESPONSE},
       {ws(std::string(126, 'x'), 9), Error::MALFORMED_RESPONSE},
@@ -1033,9 +1048,407 @@ void test_cancellation_from_read_wins_over_readable_early_transcript()
   session.acknowledge();
 }
 
+void test_reply_pcm_starts_before_terminal_event_and_keeps_assistant_text()
+{
+  Session session;
+  session.start();
+  session.finishCapture();
+  const std::string pcm(RobotAudio::kPlaybackPrebufferBytes, '\x31');
+  session.receive(ws(pcm, 2));
+  TEST_ASSERT_FALSE(session.upload.done());
+  session.audio.update(fakeMillis());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(AudioStatus::PLAYING),
+      static_cast<int>(session.audio.status()));
+  session.receive(ws("{\"type\":\"assistant.transcript\",\"text\":\"reply\"}"));
+  TEST_ASSERT_FALSE(session.upload.done());
+  session.receive(ws("{\"type\":\"future.event\"}") + ws("{\"type\":\"response.done\"}"));
+  assertError(Error::NONE, session.upload);
+  TEST_ASSERT_EQUAL_UINT(5, session.parser.textLength());
+  TEST_ASSERT_EQUAL_STRING("reply", session.text);
+  session.acknowledge();
+}
+
+std::string replyPcm(size_t count, size_t offset = 0)
+{
+  std::string pcm;
+  for (size_t i = 0; i < count; ++i)
+  {
+    pcm.push_back(((i + offset) * 71 + (i + offset) / 256) & 255);
+  }
+  return pcm;
+}
+
+void drainReply(Session& session)
+{
+  for (unsigned step = 0; step < 1000 && session.audio.status() != AudioStatus::COMPLETE; ++step)
+  {
+    while (!M5.Speaker.queued.empty())
+    {
+      M5.Speaker.release();
+    }
+    fakeMillis() += 43;
+    session.audio.update(fakeMillis());
+  }
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(AudioStatus::COMPLETE),
+      static_cast<int>(session.audio.status()));
+}
+
+void assertPlayed(const std::string& expected)
+{
+  TEST_ASSERT_EQUAL_UINT(expected.size(), M5.Speaker.consumed.size() * sizeof(int16_t));
+  TEST_ASSERT_EQUAL_MEMORY(expected.data(), M5.Speaker.consumed.data(), expected.size());
+}
+
+void test_seventy_second_reply_backpressures_large_binary_frames_and_resumes_exactly()
+{
+  Session session;
+  session.start();
+  session.finishCapture();
+  const auto expected = replyPcm(70 * 48000);
+  // A legal 64-bit frame length larger than the ring is consumed incrementally.
+  session.socket.incoming = ws(expected, 2) + ws("{\"type\":\"response.done\"}");
+  const auto started = fakeMillis();
+  for (unsigned i = 0; i < 20; ++i)
+  {
+    const auto before = session.socket.readBytes;
+    session.poll();
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(8192, session.socket.readBytes - before);
+  }
+  TEST_ASSERT_FALSE(session.upload.done());
+  TEST_ASSERT_EQUAL_UINT(0, session.audio.playbackWritableBytes());
+  const auto unread = session.socket.incoming.size();
+  const auto calls = session.socket.readCalls;
+  fakeMillis() += 6000; // Deliberate read pause does not run the network clock.
+  session.poll();
+  TEST_ASSERT_FALSE(session.upload.done());
+  TEST_ASSERT_EQUAL_UINT(unread, session.socket.incoming.size());
+  TEST_ASSERT_EQUAL_UINT(calls, session.socket.readCalls);
+  session.audio.update(fakeMillis());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(AudioStatus::PLAYING),
+      static_cast<int>(session.audio.status()));
+  // Consume one speaker block per 43 ms (>70 seconds total) with a 10 ms worker.
+  uint32_t nextRelease = fakeMillis() + 43;
+  for (unsigned i = 0; i < 20000 && !session.upload.done(); ++i)
+  {
+    fakeMillis() += 10;
+    if (static_cast<int32_t>(fakeMillis() - nextRelease) >= 0 && !M5.Speaker.queued.empty())
+    {
+      M5.Speaker.release();
+      nextRelease += 43;
+    }
+    session.audio.update(fakeMillis());
+    session.poll();
+  }
+  assertError(Error::NONE, session.upload);
+  TEST_ASSERT_TRUE(session.upload.hasAudioReply());
+  TEST_ASSERT_GREATER_THAN_UINT32(70000, fakeMillis() - started);
+  TEST_ASSERT_TRUE(session.socket.incoming.empty());
+  TEST_ASSERT_EQUAL_UINT(2, fakeHeap().allocations);
+  // Worker acknowledgment may precede the final speaker blocks and DMA tail.
+  RobotAudioTestAccess::acknowledge(session.audio);
+  session.borrowed = false;
+  session.audio.releasePlaybackProducer();
+  TEST_ASSERT_FALSE(session.audio.startStreaming());
+  drainReply(session);
+  assertPlayed(expected);
+  session.acknowledge();
+}
+
+void test_variable_fragmented_binary_and_odd_samples_survive_each_socket_split()
+{
+  const auto expected = replyPcm(14366);
+  const auto wire = ws(expected.substr(0, 1), 2, false) + ws("probe", 9)
+      + ws(expected.substr(1, 6143), 0) + ws(expected.substr(6144, 1), 2)
+      + ws(expected.substr(6145), 2) + ws("{\"type\":\"response.done\"}");
+  for (size_t split : {size_t(1), size_t(2), size_t(3), size_t(7), size_t(1024)})
+  {
+    M5 = FakeM5{};
+    Session session;
+    session.start();
+    session.finishCapture();
+    session.socket.maxRead = split;
+    session.receive(wire);
+    assertError(Error::NONE, session.upload);
+    TEST_ASSERT_EQUAL_UINT(0, session.parser.textLength()); // Text is optional.
+    session.audio.update(fakeMillis());
+    drainReply(session);
+    assertPlayed(expected);
+    session.acknowledge();
+  }
+}
+
+void test_short_finished_reply_plays_and_invalid_empty_or_odd_done_is_rejected()
+{
+  for (size_t bytes : {size_t(0), size_t(1), size_t(2), size_t(127)})
+  {
+    M5 = FakeM5{};
+    Session session;
+    session.start();
+    session.finishCapture();
+    const auto pcm = replyPcm(bytes);
+    session.receive(ws(pcm, 2) + ws("{\"type\":\"response.done\"}"));
+    if (bytes == 2)
+    {
+      assertError(Error::NONE, session.upload);
+      session.audio.update(fakeMillis());
+      drainReply(session);
+      assertPlayed(pcm);
+    }
+    else
+    {
+      assertError(Error::MALFORMED_RESPONSE, session.upload);
+      session.audio.update(fakeMillis());
+      TEST_ASSERT_FALSE(M5.Speaker.running);
+    }
+    session.acknowledge();
+  }
+}
+
+void test_legacy_transcript_cannot_complete_after_any_pcm_byte()
+{
+  for (size_t split : {size_t(1), size_t(1024)})
+  {
+    for (size_t bytes : {size_t(0), size_t(1), size_t(2), size_t(3)})
+    {
+      M5 = FakeM5{};
+      Session session;
+      session.start();
+      session.finishCapture();
+      session.socket.maxRead = split;
+      session.receive(ws(replyPcm(bytes), 2)
+          + ws("{\"type\":\"transcript\",\"text\":\"legacy\"}"));
+      assertError(bytes ? Error::MALFORMED_RESPONSE : Error::NONE, session.upload);
+      session.audio.update(fakeMillis());
+      TEST_ASSERT_FALSE(M5.Speaker.running);
+      session.acknowledge();
+    }
+  }
+}
+
+void test_early_binary_and_done_boundaries_and_invalid_64_bit_lengths()
+{
+  for (unsigned mode = 0; mode < 6; ++mode)
+  {
+    Session session;
+    session.start();
+    if (mode >= 2)
+    {
+      session.finishCapture();
+    }
+    if (mode == 0)
+    {
+      session.receive(ws("\x01\x02", 2));
+    }
+    else if (mode == 1 || mode == 2)
+    {
+      session.receive(ws("{\"type\":\"response.done\"}"));
+    }
+    else if (mode == 3)
+    {
+      session.receive(std::string("\x82\x7f\x80\x00\x00\x00\x00\x01\x00\x00", 10));
+    }
+    else if (mode == 4)
+    {
+      session.receive(std::string("\x82\x7f\x00\x00\x00\x00\x00\x00\x00\x7f", 10));
+    }
+    else
+    {
+      session.receive(ws("a", 2, false) + ws("b", 2));
+    }
+    assertError(Error::MALFORMED_RESPONSE, session.upload);
+    session.acknowledge();
+  }
+  Session boundary;
+  boundary.start();
+  boundary.frames(6, 1000);
+  boundary.frames(149, 0);
+  boundary.receive(std::string("\x82", 1));
+  boundary.frames(1, 0);
+  boundary.receive(std::string("\x02" "ab", 3));
+  assertError(Error::MALFORMED_RESPONSE, boundary.upload);
+  boundary.acknowledge();
+}
+
+void test_reply_network_stall_ignores_pings_and_events_and_handles_rollover()
+{
+  for (uint32_t start : {0u, 0xffffe000u})
+  {
+    fakeMillis() = start;
+    Session session;
+    session.start();
+    session.finishCapture();
+    session.receive(ws(replyPcm(RobotAudio::kPlaybackPrebufferBytes), 2));
+    session.audio.update(fakeMillis());
+    const uint32_t progress = fakeMillis();
+    fakeMillis() = progress + 4999;
+    session.receive(ws("ping", 9) + ws("{\"type\":\"unrelated\"}"));
+    TEST_ASSERT_FALSE(session.upload.done());
+    fakeMillis() = progress + 5000;
+    session.socket.incoming = ws(replyPcm(2), 2);
+    session.poll();
+    assertError(Error::TIMED_OUT, session.upload);
+    TEST_ASSERT_FALSE(session.socket.incoming.empty()); // Expiry wins over late bytes.
+    session.audio.update(fakeMillis());
+    TEST_ASSERT_FALSE(M5.Speaker.running);
+    session.acknowledge();
+  }
+}
+
+void test_error_or_eof_after_playback_starts_cancels_and_holds_storage_until_ack()
+{
+  for (bool eof : {false, true})
+  {
+    M5 = FakeM5{};
+    Session session;
+    session.start();
+    session.finishCapture();
+    session.receive(ws(replyPcm(RobotAudio::kPlaybackPrebufferBytes), 2));
+    session.audio.update(fakeMillis());
+    TEST_ASSERT_TRUE(M5.Speaker.running);
+    if (eof)
+    {
+      session.socket.disconnected = true;
+      session.poll();
+    }
+    else
+    {
+      session.receive(ws("{\"type\":\"error\"}"));
+    }
+    assertError(eof ? Error::IO_FAILED : Error::GATEWAY_REJECTED, session.upload);
+    session.audio.update(fakeMillis());
+    TEST_ASSERT_FALSE(M5.Speaker.running);
+    TEST_ASSERT_FALSE(session.audio.prepareQueuedPlayback());
+    TEST_ASSERT_FALSE(session.audio.startStreaming());
+    session.acknowledge();
+    TEST_ASSERT_TRUE(session.audio.prepareQueuedPlayback());
+    session.audio.cancelQueuedPlayback();
+    session.audio.releasePlaybackProducer();
+    session.audio.stop();
+  }
+}
+
+void test_result_receive_budget_has_throughput_margin_at_ten_ms_polling()
+{
+  Session session;
+  session.start();
+  session.finishCapture();
+  session.socket.incoming = ws(replyPcm(12000), 2);
+  const auto before = session.socket.readBytes;
+  session.poll();
+  TEST_ASSERT_GREATER_THAN_UINT(480, session.socket.readBytes - before);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT(8192, session.socket.readBytes - before);
+  TEST_ASSERT_FALSE(session.socket.incoming.empty());
+  session.audio.stop();
+  session.poll();
+  assertError(Error::CANCELLED, session.upload);
+  session.acknowledge();
+}
+
+void test_timely_legacy_text_retains_partial_window_past_first_data_deadline()
+{
+  for (uint32_t start : {0u, 0xffff0000u})
+  {
+    fakeMillis() = start;
+    Session session;
+    session.start();
+    session.finishCapture();
+    const auto stopped = fakeMillis();
+    fakeMillis() = stopped + 24999;
+    session.receive(ws("{\"type\":\"trans", 1, false));
+    fakeMillis() += 4999;
+    session.receive(ws("cript\",\"text\":\"hello\"}", 0));
+    assertError(Error::NONE, session.upload);
+    TEST_ASSERT_EQUAL_STRING("hello", session.text);
+    session.acknowledge();
+  }
+}
+
+void test_oversized_optional_assistant_text_does_not_stop_pcm()
+{
+  Session session;
+  session.start();
+  session.finishCapture();
+  session.receive(ws("{\"type\":\"assistant.transcript\",\"text\":\"" + std::string(70000, 'x') + "\"}"));
+  TEST_ASSERT_FALSE(session.upload.done());
+  session.receive(ws(replyPcm(2), 2) + ws("{\"type\":\"response.done\"}"));
+  assertError(Error::NONE, session.upload);
+  TEST_ASSERT_EQUAL_UINT(0, session.parser.textLength());
+  session.audio.update(fakeMillis());
+  drainReply(session);
+  assertPlayed(replyPcm(2));
+  session.acknowledge();
+}
+
+void test_coalesced_tiny_deltas_keep_receive_throughput_above_pcm_rate()
+{
+  Session session;
+  session.start();
+  session.finishCapture();
+  for (unsigned i = 0; i < 1000; ++i)
+  {
+    session.socket.incoming += ws(replyPcm(2, i * 2), 2);
+  }
+  const auto before = session.audio.playbackWritableBytes();
+  session.poll();
+  TEST_ASSERT_GREATER_THAN_UINT(480, before - session.audio.playbackWritableBytes());
+  TEST_ASSERT_FALSE(session.upload.done());
+  session.audio.stop();
+  session.poll();
+  assertError(Error::CANCELLED, session.upload);
+  session.acknowledge();
+}
+
+void test_reserved_read_handles_half_sample_and_headers_at_full_ring_boundary()
+{
+  Session session;
+  session.start();
+  session.finishCapture();
+  const auto expected = replyPcm(RobotAudio::kPlaybackBytes);
+  session.socket.incoming = ws(expected.substr(0, expected.size() - 2), 2)
+      + ws(expected.substr(expected.size() - 2, 1), 2)
+      + ws(expected.substr(expected.size() - 1), 2) + ws("{\"type\":\"response.done\"}");
+  for (unsigned i = 0; i < 20 && session.audio.playbackWritableBytes(); ++i)
+  {
+    session.poll();
+  }
+  TEST_ASSERT_FALSE(session.upload.done());
+  TEST_ASSERT_EQUAL_UINT(0, session.audio.playbackWritableBytes());
+  const auto unread = session.socket.incoming.size();
+  session.poll();
+  TEST_ASSERT_EQUAL_UINT(unread, session.socket.incoming.size());
+  session.audio.update(fakeMillis());
+  for (unsigned i = 0; i < 100 && !session.upload.done(); ++i)
+  {
+    while (!M5.Speaker.queued.empty())
+    {
+      M5.Speaker.release();
+    }
+    fakeMillis() += 43;
+    session.audio.update(fakeMillis());
+    session.poll();
+  }
+  assertError(Error::NONE, session.upload);
+  drainReply(session);
+  assertPlayed(expected);
+  session.acknowledge();
+}
+
 int main()
 {
   UNITY_BEGIN();
+  RUN_TEST(test_reserved_read_handles_half_sample_and_headers_at_full_ring_boundary);
+  RUN_TEST(test_coalesced_tiny_deltas_keep_receive_throughput_above_pcm_rate);
+  RUN_TEST(test_timely_legacy_text_retains_partial_window_past_first_data_deadline);
+  RUN_TEST(test_oversized_optional_assistant_text_does_not_stop_pcm);
+  RUN_TEST(test_seventy_second_reply_backpressures_large_binary_frames_and_resumes_exactly);
+  RUN_TEST(test_variable_fragmented_binary_and_odd_samples_survive_each_socket_split);
+  RUN_TEST(test_short_finished_reply_plays_and_invalid_empty_or_odd_done_is_rejected);
+  RUN_TEST(test_legacy_transcript_cannot_complete_after_any_pcm_byte);
+  RUN_TEST(test_early_binary_and_done_boundaries_and_invalid_64_bit_lengths);
+  RUN_TEST(test_reply_network_stall_ignores_pings_and_events_and_handles_rollover);
+  RUN_TEST(test_error_or_eof_after_playback_starts_cancels_and_holds_storage_until_ack);
+  RUN_TEST(test_result_receive_budget_has_throughput_margin_at_ten_ms_polling);
+  RUN_TEST(test_reply_pcm_starts_before_terminal_event_and_keeps_assistant_text);
   RUN_TEST(test_cancellation_from_pre_stop_read_blocks_stop_for_both_signals);
   RUN_TEST(test_cancellation_during_partial_stop_read_prevents_all_remaining_bytes);
   RUN_TEST(test_cancellation_from_read_wins_over_readable_early_transcript);

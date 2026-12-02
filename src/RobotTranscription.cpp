@@ -189,6 +189,10 @@ RobotTranscription::Error RobotTranscription::startSession(
   {
     return Error::WIFI_DISCONNECTED;
   }
+  if (!audio.prepareQueuedPlayback())
+  {
+    return Error::PLAYBACK_UNAVAILABLE;
+  }
   runtime->session.ready.store(false, std::memory_order_relaxed);
   runtime->session.attached.store(false, std::memory_order_relaxed);
   runtime->session.cancelled.store(false, std::memory_order_relaxed);
@@ -196,6 +200,8 @@ RobotTranscription::Error RobotTranscription::startSession(
   const Runtime::Request request{&audio, requestId, acceptedAt};
   if (xQueueSend(runtime->requests, &request, 0) != pdTRUE)
   {
+    audio.cancelQueuedPlayback();
+    audio.releasePlaybackProducer(); // No worker received this reservation.
     return Error::BUSY;
   }
   requestedAudio = &audio;
@@ -250,6 +256,7 @@ bool RobotTranscription::poll(Result& result)
   {
     requestedAudio->releaseStream();
   }
+  requestedAudio->releasePlaybackProducer();
   borrowed = false;
   requestedAudio = nullptr;
   pending = false;
@@ -295,13 +302,17 @@ void RobotTranscription::Runtime::run()
 
 void RobotTranscription::Runtime::perform(const Request& request)
 {
-  result = Result{};
+  result.error = Error::NONE;
+  result.audioReply = false;
+  result.textLength = 0;
+  result.text[0] = '\0';
   result.requestId = request.requestId;
   TranscriptionProtocol::VoiceMessageParser parser(message, result.text);
   if (WiFi.status() != WL_CONNECTED)
   {
     wifiReady.store(false);
     result.error = Error::WIFI_DISCONNECTED;
+    request.audio->cancelQueuedPlayback();
     earlyError.store(result.error, std::memory_order_release);
   }
   else
@@ -311,6 +322,7 @@ void RobotTranscription::Runtime::perform(const Request& request)
   result.textLength = result.error == Error::NONE ? parser.textLength() : 0;
   if (result.error != Error::NONE)
   {
+    request.audio->cancelQueuedPlayback();
     result.text[0] = '\0';
   }
 }
@@ -318,8 +330,12 @@ void RobotTranscription::Runtime::perform(const Request& request)
 RobotTranscription::Error RobotTranscription::Runtime::exchange(
     const Request& request, TranscriptionProtocol::VoiceMessageParser& parser)
 {
-  const auto report = [this](Error error)
+  const auto report = [this, &request](Error error)
   {
+    if (error != Error::NONE)
+    {
+      request.audio->cancelQueuedPlayback();
+    }
     if (error != Error::NONE && error != Error::CANCELLED)
     {
       earlyError.store(error, std::memory_order_release);
@@ -445,6 +461,7 @@ RobotTranscription::Error RobotTranscription::Runtime::exchange(
       pauseWorker();
     }
   }
+  result.audioReply = upload.error() == Error::NONE && upload.hasAudioReply();
   return report(upload.error());
 }
 
@@ -468,6 +485,8 @@ const char* RobotTranscription::errorMessage(Error error)
       return "previous transcription has not finished cleanup";
     case Error::INVALID_CLIP:
       return "no active recording stream to transcribe";
+    case Error::PLAYBACK_UNAVAILABLE:
+      return "reply playback buffer is unavailable";
     case Error::CONNECT_FAILED:
       return "could not connect to voice gateway";
     case Error::IO_FAILED:

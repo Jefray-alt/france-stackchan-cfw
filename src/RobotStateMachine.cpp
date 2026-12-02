@@ -57,7 +57,7 @@ bool RobotStateMachine::update(bool wasPressed, uint32_t now, const Inputs& inpu
   {
     if (!startingCapture && static_cast<uint32_t>(now - preparationStartedAt) >= 10000)
     {
-      return fail(Failure::TRANSCRIPTION_TIMED_OUT, now);
+      return fail(Failure::PREPARATION_TIMED_OUT, now);
     }
     if (inputs.resultRequestId == activeRequestId && inputs.resultStatus != ResultStatus::NONE)
     {
@@ -113,9 +113,13 @@ bool RobotStateMachine::update(bool wasPressed, uint32_t now, const Inputs& inpu
 
   if (state == RobotState::THINKING)
   {
-    if (static_cast<uint32_t>(now - lastStateChange) >= 30000)
+    if (thinkingTimedOut(now))
     {
-      return fail(Failure::TRANSCRIPTION_TIMED_OUT, now);
+      return fail(Failure::REPLY_START_TIMED_OUT, now);
+    }
+    if (inputs.audioStatus == RobotAudio::Status::FAILED)
+    {
+      return fail(Failure::PLAYBACK_FAILED, now);
     }
     if (inputs.resultStatus != ResultStatus::NONE &&
         inputs.resultRequestId == activeRequestId)
@@ -124,11 +128,43 @@ bool RobotStateMachine::update(bool wasPressed, uint32_t now, const Inputs& inpu
       {
         return fail(Failure::TRANSCRIPTION_FAILED, now);
       }
-      requestedActions.completion = inputs.resultStatus == ResultStatus::EMPTY
-          ? Completion::NO_SPEECH : Completion::TRANSCRIPT;
-      return setState(RobotState::IDLE, now);
+      if (inputs.resultStatus != ResultStatus::AUDIO)
+      {
+        requestedActions.completion = inputs.resultStatus == ResultStatus::EMPTY
+            ? Completion::NO_SPEECH : Completion::TRANSCRIPT;
+        return setState(RobotState::IDLE, now);
+      }
     }
-    // Ignore busy touches, stale IDs and playback facts. Never queue a press.
+    if (inputs.audioStatus == RobotAudio::Status::PLAYING
+        || inputs.audioStatus == RobotAudio::Status::COMPLETE)
+    {
+      return setState(RobotState::SPEAKING, now);
+    }
+    // Ignore busy touches and stale IDs. Never queue a press.
+    return false;
+  }
+
+  if (state == RobotState::SPEAKING)
+  {
+    if (inputs.audioStatus == RobotAudio::Status::FAILED)
+    {
+      return fail(Failure::PLAYBACK_FAILED, now);
+    }
+    if (inputs.resultRequestId == activeRequestId)
+    {
+      if (inputs.resultStatus == ResultStatus::FAILED || inputs.resultStatus == ResultStatus::CANCELLED)
+      {
+        return fail(Failure::TRANSCRIPTION_FAILED, now);
+      }
+      if (inputs.resultStatus == ResultStatus::AUDIO && !inputs.requestPending
+          && inputs.audioStatus == RobotAudio::Status::COMPLETE)
+      {
+        requestedActions.completion = Completion::AUDIO;
+        return setState(RobotState::IDLE, now);
+      }
+    }
+    // PLAYING persists through underrun and DMA drain. Cleanup may finish
+    // before or after the speaker; both must complete for this request.
     return false;
   }
 

@@ -28,6 +28,8 @@ namespace TranscriptionProtocol
     READING,
     READY,
     TRANSCRIPT,
+    ASSISTANT_TRANSCRIPT,
+    RESPONSE_DONE,
     GATEWAY_ERROR,
     IGNORED,
     MALFORMED,
@@ -36,7 +38,9 @@ namespace TranscriptionProtocol
   };
 
   // Caller-owned storage must survive this parser: kMaxVoiceMessageBytes for
-  // message and kMaxTranscriptBytes + 1 for text. Keep these out of small task
+  // message and kMaxTranscriptBytes + 1 for text. Optional assistant text past
+  // its limit is omitted; canonical oversized events stream through validation.
+  // Keep these buffers out of small task
   // stacks. feed() assembles one WebSocket text message across fragments; only
   // its last fragment has finalFragment=true. reset() starts the next message.
   // Terminal status is latched until reset(). Valid unknown event types return
@@ -45,7 +49,8 @@ namespace TranscriptionProtocol
   {
   public:
     VoiceMessageParser(char* message, char* text);
-    void reset();
+    // Preserve an accepted optional assistant transcript across later events.
+    void reset(bool preserveText = false);
     VoiceStatus feed(const uint8_t* bytes, size_t count, bool finalFragment);
     VoiceStatus status() const { return currentStatus; }
     size_t textLength() const { return textBytes; }
@@ -57,6 +62,26 @@ namespace TranscriptionProtocol
     size_t messageBytes = 0;
     size_t textBytes = 0;
     VoiceStatus currentStatus = VoiceStatus::READING;
+    // The gateway's canonical type-first optional transcript can exceed the
+    // JSON buffer. Validate and discard that text with fixed storage; it must
+    // never impose a duration limit on the independent PCM stream.
+    enum class OptionalState
+    {
+      PREFIX, TEXT, ESCAPE, UNICODE, LOW_SLASH, LOW_U, LOW_UNICODE,
+      AFTER_TEXT, AFTER_BRACE, INVALID
+    };
+    OptionalState optionalState = OptionalState::PREFIX;
+    size_t optionalPrefixBytes = 0;
+    bool canonicalAssistant = false;
+    bool discardedAssistant = false;
+    unsigned unicodeDigits = 0;
+    uint32_t unicodeValue = 0;
+    unsigned utf8Remaining = 0;
+    uint32_t utf8Value = 0;
+    uint32_t utf8Minimum = 0;
+    bool invalidOptionalUtf8 = false;
+
+    void optionalByte(uint8_t byte);
   };
 
 }

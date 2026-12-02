@@ -143,7 +143,12 @@ namespace
       {
         return VoiceStatus::GATEWAY_ERROR;
       }
-      if (typeBytes != 10 || std::memcmp(type, "transcript", 10) != 0)
+      if (typeBytes == 13 && std::memcmp(type, "response.done", 13) == 0)
+      {
+        return VoiceStatus::RESPONSE_DONE;
+      }
+      const bool assistant = typeBytes == 20 && std::memcmp(type, "assistant.transcript", 20) == 0;
+      if (!assistant && (typeBytes != 10 || std::memcmp(type, "transcript", 10) != 0))
       {
         return VoiceStatus::IGNORED;
       }
@@ -157,17 +162,17 @@ namespace
       {
         textBytes = 0;
         text[0] = '\0';
-        return VoiceStatus::TOO_LARGE;
+        return assistant ? VoiceStatus::ASSISTANT_TRANSCRIPT : VoiceStatus::TOO_LARGE;
       }
       text[textBytes] = '\0';
-      return VoiceStatus::TRANSCRIPT;
+      return assistant ? VoiceStatus::ASSISTANT_TRANSCRIPT : VoiceStatus::TRANSCRIPT;
     }
 
   private:
     const char* bytes;
     size_t count;
     size_t offset = 0;
-    char type[11] = {};
+    char type[20] = {};
     size_t typeBytes = 0;
     size_t textOffset = 0;
     bool haveType = false;
@@ -517,12 +522,166 @@ namespace TranscriptionProtocol
     reset();
   }
 
-  void VoiceMessageParser::reset()
+  void VoiceMessageParser::reset(bool preserveText)
   {
     messageBytes = 0;
-    textBytes = 0;
-    text[0] = '\0';
+    if (!preserveText)
+    {
+      textBytes = 0;
+      text[0] = '\0';
+    }
     currentStatus = VoiceStatus::READING;
+    optionalState = OptionalState::PREFIX;
+    optionalPrefixBytes = 0;
+    canonicalAssistant = discardedAssistant = invalidOptionalUtf8 = false;
+    unicodeDigits = utf8Remaining = 0;
+    unicodeValue = utf8Value = utf8Minimum = 0;
+  }
+
+  void VoiceMessageParser::optionalByte(uint8_t byte)
+  {
+    static constexpr char prefix[] = "{\"type\":\"assistant.transcript\",\"text\":\"";
+    if (optionalState == OptionalState::PREFIX)
+    {
+      if (byte != static_cast<uint8_t>(prefix[optionalPrefixBytes]))
+      {
+        optionalState = OptionalState::INVALID;
+      }
+      else if (++optionalPrefixBytes == sizeof(prefix) - 1)
+      {
+        canonicalAssistant = true;
+        optionalState = OptionalState::TEXT;
+      }
+      return;
+    }
+    if (!canonicalAssistant)
+    {
+      return;
+    }
+    // Validate all discarded raw UTF-8, including invalid continuation/scalars.
+    if (utf8Remaining)
+    {
+      if ((byte & 0xc0) != 0x80)
+      {
+        invalidOptionalUtf8 = true;
+      }
+      utf8Value = (utf8Value << 6) | (byte & 63);
+      if (--utf8Remaining == 0 && (utf8Value < utf8Minimum || utf8Value > 0x10ffff
+          || (utf8Value >= 0xd800 && utf8Value <= 0xdfff)))
+      {
+        invalidOptionalUtf8 = true;
+      }
+    }
+    else if (byte >= 0x80)
+    {
+      if (byte >= 0xc2 && byte <= 0xdf)
+      {
+        utf8Remaining = 1;
+        utf8Value = byte & 31;
+        utf8Minimum = 0x80;
+      }
+      else if (byte >= 0xe0 && byte <= 0xef)
+      {
+        utf8Remaining = 2;
+        utf8Value = byte & 15;
+        utf8Minimum = 0x800;
+      }
+      else if (byte >= 0xf0 && byte <= 0xf4)
+      {
+        utf8Remaining = 3;
+        utf8Value = byte & 7;
+        utf8Minimum = 0x10000;
+      }
+      else
+      {
+        invalidOptionalUtf8 = true;
+      }
+    }
+    switch (optionalState)
+    {
+      case OptionalState::TEXT:
+        if (byte == '"')
+        {
+          optionalState = OptionalState::AFTER_TEXT;
+        }
+        else if (byte == '\\')
+        {
+          optionalState = OptionalState::ESCAPE;
+        }
+        else if (byte < 32)
+        {
+          optionalState = OptionalState::INVALID;
+        }
+        break;
+      case OptionalState::ESCAPE:
+        if (byte == 'u')
+        {
+          optionalState = OptionalState::UNICODE;
+          unicodeValue = unicodeDigits = 0;
+        }
+        else
+        {
+          optionalState = std::strchr("\"\\/bfnrt", byte) && byte
+              ? OptionalState::TEXT : OptionalState::INVALID;
+        }
+        break;
+      case OptionalState::LOW_SLASH:
+        optionalState = byte == '\\' ? OptionalState::LOW_U : OptionalState::INVALID;
+        break;
+      case OptionalState::LOW_U:
+        optionalState = byte == 'u' ? OptionalState::LOW_UNICODE : OptionalState::INVALID;
+        unicodeValue = unicodeDigits = 0;
+        break;
+      case OptionalState::UNICODE:
+      case OptionalState::LOW_UNICODE:
+      {
+        const uint8_t value = lower(byte);
+        if (value >= '0' && value <= '9')
+        {
+          unicodeValue = (unicodeValue << 4) | (value - '0');
+        }
+        else if (value >= 'a' && value <= 'f')
+        {
+          unicodeValue = (unicodeValue << 4) | (value - 'a' + 10);
+        }
+        else
+        {
+          optionalState = OptionalState::INVALID;
+          break;
+        }
+        if (++unicodeDigits == 4)
+        {
+          if (optionalState == OptionalState::LOW_UNICODE)
+          {
+            optionalState = unicodeValue >= 0xdc00 && unicodeValue <= 0xdfff
+                ? OptionalState::TEXT : OptionalState::INVALID;
+          }
+          else if (unicodeValue >= 0xd800 && unicodeValue <= 0xdbff)
+          {
+            optionalState = OptionalState::LOW_SLASH;
+          }
+          else
+          {
+            optionalState = unicodeValue >= 0xdc00 && unicodeValue <= 0xdfff
+                ? OptionalState::INVALID : OptionalState::TEXT;
+          }
+        }
+        break;
+      }
+      case OptionalState::AFTER_TEXT:
+      case OptionalState::AFTER_BRACE:
+        if (byte == '}' && optionalState == OptionalState::AFTER_TEXT)
+        {
+          optionalState = OptionalState::AFTER_BRACE;
+        }
+        else if (byte != ' ' && byte != '\r' && byte != '\n' && byte != '\t')
+        {
+          optionalState = OptionalState::INVALID;
+        }
+        break;
+      default:
+        break;
+    }
   }
 
   VoiceStatus VoiceMessageParser::feed(const uint8_t* bytes, size_t count, bool finalFragment)
@@ -531,22 +690,37 @@ namespace TranscriptionProtocol
     {
       return currentStatus;
     }
-    if (count > kMaxVoiceMessageBytes - messageBytes)
-    {
-      return currentStatus = VoiceStatus::TOO_LARGE;
-    }
     if (count && !bytes)
     {
       return currentStatus = VoiceStatus::MALFORMED;
     }
-    if (count)
+    for (size_t i = 0; i < count; ++i)
     {
-      std::memcpy(message + messageBytes, bytes, count);
-      messageBytes += count;
+      optionalByte(bytes[i]);
+      if (messageBytes < kMaxVoiceMessageBytes)
+      {
+        message[messageBytes++] = bytes[i];
+      }
+      else if (canonicalAssistant)
+      {
+        discardedAssistant = true;
+      }
+      else
+      {
+        return currentStatus = VoiceStatus::TOO_LARGE;
+      }
     }
     if (finalFragment)
     {
-      if (!validUtf8(message, messageBytes))
+      if (discardedAssistant)
+      {
+        textBytes = 0;
+        text[0] = '\0';
+        currentStatus = invalidOptionalUtf8 || utf8Remaining ? VoiceStatus::INVALID_UTF8
+            : optionalState != OptionalState::AFTER_BRACE ? VoiceStatus::MALFORMED
+            : VoiceStatus::ASSISTANT_TRANSCRIPT;
+      }
+      else if (!validUtf8(message, messageBytes))
       {
         currentStatus = VoiceStatus::INVALID_UTF8;
       }
