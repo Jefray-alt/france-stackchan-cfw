@@ -334,7 +334,7 @@ void test_seventy_seconds_streams_ordered_frames_and_exact_tail_before_stop()
   std::string expected;
   for (unsigned i = 0; i < 3500; ++i)
   {
-    const int16_t value = 100 + i % 20000;
+    const int16_t value = 300 + i % 20000;
     for (size_t n = 0; n < RobotAudio::kFrameSamples; ++n)
     {
       expected.push_back(value & 255);
@@ -469,11 +469,11 @@ void test_delayed_onset_cumulative_activity_and_hangover_reset_across_rollover()
   fakeMillis() = 0xFFFFF000u;
   Session session;
   session.start();
-  session.frames(149, 99); // Just before the initial three-second quiet limit.
-  session.frames(3, 100);
-  session.frames(149, 0);
-  session.frames(3, -100); // Cumulative 120 ms activity and a fresh hangover.
-  session.frames(149, 0);
+  session.frames(149, 299); // Just below activity at the initial quiet limit.
+  session.frames(3, 300);
+  session.frames(149, 299);
+  session.frames(3, -300); // Cumulative 120 ms activity and a fresh hangover.
+  session.frames(149, 299);
   TEST_ASSERT_EQUAL_INT(
       static_cast<int>(AudioStatus::RECORDING), static_cast<int>(session.audio.status()));
   session.frames(1, 0);
@@ -487,6 +487,63 @@ void test_delayed_onset_cumulative_activity_and_hangover_reset_across_rollover()
   session.poll();
   assertError(Error::NONE, session.upload);
   session.acknowledge();
+}
+
+void test_measured_room_noise_returns_no_speech_at_three_seconds()
+{
+  for (unsigned cycle = 0; cycle < 2; ++cycle)
+  {
+    Session session;
+    session.start();
+    for (unsigned frame = 0; frame < 149; ++frame)
+    {
+      session.frame(frame % 40 == 0 ? 253 : 170);
+    }
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(AudioStatus::RECORDING), static_cast<int>(session.audio.status()));
+    session.frame(253);
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(AudioStatus::NO_SPEECH), static_cast<int>(session.audio.status()));
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    assertError(Error::CANCELLED, session.upload);
+    bool stopped;
+    decoded(session.socket.output, stopped);
+    TEST_ASSERT_FALSE(stopped);
+    TEST_ASSERT_EQUAL_UINT(0, session.parser.textLength());
+    session.acknowledge();
+  }
+}
+
+void test_measured_room_noise_after_speech_finishes_at_three_seconds()
+{
+  for (unsigned cycle = 0; cycle < 2; ++cycle)
+  {
+    Session session;
+    session.start();
+    session.frames(6, 600);
+    for (unsigned frame = 0; frame < 149; ++frame)
+    {
+      session.frame(frame % 40 == 0 ? 253 : 170);
+    }
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(AudioStatus::RECORDING), static_cast<int>(session.audio.status()));
+    session.frame(253);
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(AudioStatus::RECORDED), static_cast<int>(session.audio.status()));
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    bool stopped;
+    const auto pcm = decoded(session.socket.output, stopped);
+    TEST_ASSERT_TRUE(stopped);
+    TEST_ASSERT_EQUAL_UINT(156 * 640, pcm.size());
+    const auto sent = session.socket.output.size();
+    session.poll();
+    TEST_ASSERT_EQUAL(sent, session.socket.output.size());
+    session.socket.respond();
+    session.poll();
+    assertError(Error::NONE, session.upload);
+    TEST_ASSERT_EQUAL_STRING("hello", session.text);
+    session.acknowledge();
+  }
 }
 
 void test_fragmented_transcript_with_ping_and_embedded_nul_preserves_length()
@@ -996,6 +1053,8 @@ int main()
   RUN_TEST(test_partial_writes_preserve_ring_and_masking_does_not_modify_pcm);
   RUN_TEST(test_quiet_noise_and_capture_failures_cancel_without_stop_and_hold_ring);
   RUN_TEST(test_delayed_onset_cumulative_activity_and_hangover_reset_across_rollover);
+  RUN_TEST(test_measured_room_noise_returns_no_speech_at_three_seconds);
+  RUN_TEST(test_measured_room_noise_after_speech_finishes_at_three_seconds);
   RUN_TEST(test_fragmented_transcript_with_ping_and_embedded_nul_preserves_length);
   RUN_TEST(test_early_transcript_begun_before_stop_is_rejected_even_if_completed_after);
   RUN_TEST(test_transcript_header_started_before_stop_cannot_become_a_result);

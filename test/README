@@ -72,6 +72,12 @@ Both session and attached-audio cancellation are rechecked after each read befor
 parsing its returned bytes, and immediately before writes after the stop drain.
 Read-callback regressions cover would-block/data returns and partially sent stop:
 cancellation emits no further bytes and wins over a readable early transcript.
+Measured room-noise regressions use 170-unit frames with periodic 253-unit peaks:
+a quiet tap cancels at exactly three seconds, and speech followed by the same
+noise finalizes once at three seconds and receives a transcript. Both repeat.
+The 299/300-unit streaming boundary, negative amplitude, cumulative minimum
+activity and a sub-three-second pause run across clock rollover. Standalone
+record/replay keeps its separate 100-unit boundary coverage.
 Preparation cancellation starts
 no mic and never sends stop. Cleanup acknowledgment in the fixture models the
 point at which the real socket owner has stopped reading and closed.

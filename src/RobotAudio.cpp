@@ -421,7 +421,7 @@ void RobotAudio::processStreaming()
     {
       processedSamples += kFrameSamples;
     }
-    if (energy >= kActivityThreshold * kFrameSamples)
+    if (energy >= kStreamingActivityThreshold * kFrameSamples)
     {
       if (activitySamples < kMinimumActivitySamples)
       {

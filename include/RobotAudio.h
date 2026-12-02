@@ -41,8 +41,10 @@ public:
   static constexpr size_t kInitialSilenceSamples = 48000; // 3 seconds.
   static constexpr size_t kHangoverSamples = 48000;       // 3000 ms.
   static constexpr size_t kMinimumActivitySamples = 1920; // 120 ms.
-  // Mean absolute PCM amplitude. Initial setting; tune on CoreS3.
+  // Mean absolute PCM amplitude for standalone record/replay.
   static constexpr uint32_t kActivityThreshold = 100;
+  // Streaming room-noise frames measured 128-253 units on the CoreS3.
+  static constexpr uint32_t kStreamingActivityThreshold = 300;
 
   struct Clip
   {

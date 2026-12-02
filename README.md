@@ -100,8 +100,11 @@ connection without `audio.stop`, so no upstream commit is requested. There is no
 automatic replay. The standalone `startRecording()`/`startPlayback()` API retains
 its reusable ten-second clip.
 
-Detection uses mean absolute energy on 20 ms frames with a threshold of 100 PCM
-units. Tune the threshold and sample windows in `include/RobotAudio.h` on CoreS3.
+Streaming detection uses mean absolute energy on 20 ms frames with a threshold
+of 300 PCM units, tuned above the reported CoreS3's measured room noise of
+128–253 units per frame. Standalone record/replay retains its 100-unit threshold.
+Tune the thresholds in `include/RobotAudio.h` for the microphone and environment;
+the initial and trailing quiet windows remain three seconds.
 Steady noise can keep capture open and transcription can produce text from noise.
 AI replies and generated audio remain later work.
 
