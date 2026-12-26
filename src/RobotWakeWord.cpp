@@ -67,6 +67,7 @@ struct RobotWakeWord::Engine
   std::unique_ptr<int16_t[]> chunk;
   size_t capacity = 0;
   size_t filled = 0;
+  bool hasHistory = false;
 
   ~Engine()
   {
@@ -155,6 +156,7 @@ bool RobotWakeWord::detect(const int16_t* samples, size_t count)
     samples += copied;
     if (active.filled == active.capacity)
     {
+      active.hasHistory = true;
       if (active.iface->detect(active.model, active.chunk.get()) == WAKENET_DETECTED)
       {
         matched = true;
@@ -165,11 +167,29 @@ bool RobotWakeWord::detect(const int16_t* samples, size_t count)
   return matched;
 }
 
-void RobotWakeWord::reset()
+bool RobotWakeWord::reset()
 {
-  if (engine)
+  if (!engine)
   {
-    engine->filled = 0;
-    engine->iface->clean(engine->model);
+    return false;
   }
+
+  engine->filled = 0;
+  if (!engine->hasHistory)
+  {
+    return true;
+  }
+
+  // This ESP32-S3 WakeNet9 SDK's clean() walks nine convolution queue
+  // pointers even though create() allocates six. Recreate the detector on
+  // rearm, keeping the flash model mapped and retaining the PCM buffer.
+  engine->iface->destroy(engine->model);
+  engine->model = engine->iface->create(kModel, DET_MODE_90);
+  if (!engine->model)
+  {
+    engine.reset();
+    return false;
+  }
+  engine->hasHistory = false;
+  return true;
 }

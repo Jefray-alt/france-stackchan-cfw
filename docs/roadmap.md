@@ -82,6 +82,12 @@ Native tests exercise model fallback, capture ordering and ownership, timeout
 recovery, speaker rearming, and touch priority.
 [Model and configuration setup](../README.md#say-hi-stackchan)
 
+The first device check reported a `LoadProhibited` reboot just after WakeNet
+initialization. The linked WakeNet9 reset routine reads beyond its queue table.
+The firmware now uses the fresh model at boot and recreates the detector when
+rearming after inference. Native regressions cover both paths and tap fallback
+if the detector cannot restart. Reflash and check repeated voice turns on CoreS3.
+
 CoreS3 validation is pending. Check the start of an immediate command, latency
 to the listening pose, detection in room noise, false triggers during speaker
 playback, Wi-Fi loss and recovery, ring high-water, minimum free internal heap,

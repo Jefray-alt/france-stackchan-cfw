@@ -844,6 +844,39 @@ void test_wake_capture_progress_watchdog_starts_at_attachment()
   TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
 }
 
+void test_wake_monitor_starts_without_sdk_clean_and_recovers_to_tap_if_reload_fails()
+{
+  RobotController controller;
+  beginWithWakeWord(controller);
+  TEST_ASSERT_EQUAL_UINT(0, WakeNetFixture::state().resets);
+  TEST_ASSERT_EQUAL_UINT(1, WakeNetFixture::state().creates);
+  detectWakeWord(controller);
+
+  earlyError = RobotTranscription::Error::IO_FAILED;
+  controller.update();
+  TEST_ASSERT_TRUE(cancelRequested);
+  acknowledgeReply(false, "", RobotTranscription::Error::CANCELLED);
+  controller.update();
+  WakeNetFixture::state().failCreate = true;
+  controller.update();
+  TEST_ASSERT_EQUAL_UINT(0, WakeNetFixture::state().resets);
+  TEST_ASSERT_EQUAL_UINT(2, WakeNetFixture::state().creates);
+  TEST_ASSERT_EQUAL_UINT(1, WakeNetFixture::state().destroys);
+  TEST_ASSERT_EQUAL_UINT(1, WakeNetFixture::state().unloads);
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, Serial.output.find("Tap to talk"));
+  controller.update();
+  TEST_ASSERT_EQUAL_UINT(2, WakeNetFixture::state().creates);
+
+  M5.Touch.pressed = true;
+  controller.update();
+  gatewayReady = true;
+  controller.update();
+  TEST_ASSERT_TRUE(attached);
+  TEST_ASSERT_TRUE(M5.Mic.running);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::LISTENING), static_cast<int>(displayed));
+}
+
 int main()
 {
   UNITY_BEGIN();
@@ -865,5 +898,6 @@ int main()
   RUN_TEST(test_wake_word_rearms_when_cancelled_session_cleans_up_after_sleep);
   RUN_TEST(test_running_wake_microphone_without_frames_retries_across_rollover);
   RUN_TEST(test_wake_capture_progress_watchdog_starts_at_attachment);
+  RUN_TEST(test_wake_monitor_starts_without_sdk_clean_and_recovers_to_tap_if_reload_fails);
   return UNITY_END();
 }

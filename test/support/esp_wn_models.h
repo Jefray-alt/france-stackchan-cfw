@@ -22,10 +22,10 @@ inline const esp_wn_iface_t* esp_wn_handle_from_name(const char*)
 {
   using WakeNetFixture::state;
   static const esp_wn_iface_t iface{
-    [](const void*, det_mode_t) {
+    [](const void*, det_mode_t) -> model_iface_data_t* {
       static model_iface_data_t data;
       ++state().creates;
-      return &data;
+      return state().failCreate ? nullptr : &data;
     },
     [](model_iface_data_t*) { return state().chunkSize; },
     [](model_iface_data_t*) { return state().sampleRate; },

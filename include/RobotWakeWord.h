@@ -21,7 +21,7 @@ public:
 
   Status begin(const char* phrase);
   bool detect(const int16_t* samples, size_t count);
-  void reset();
+  bool reset();
 
 private:
   struct Engine;

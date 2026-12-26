@@ -20,6 +20,7 @@ namespace WakeNetFixture
     int sampleRate = 16000;
     int channels = 1;
     bool match = false;
+    bool failCreate = false;
     std::array<int16_t, 512> lastChunk{};
   };
 

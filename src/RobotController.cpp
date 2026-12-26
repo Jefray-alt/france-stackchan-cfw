@@ -67,7 +67,12 @@ bool RobotController::pollWakeWord(uint32_t now)
   {
     return false;
   }
-  wakeWord.reset();
+  if (!wakeWord.reset())
+  {
+    wakeEnabled = false;
+    Serial.println("Wake word unavailable: detector could not restart. Tap to talk.");
+    return false;
+  }
   if (audio.startWakeMonitoring())
   {
     wakeRetryPending = false;

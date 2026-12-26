@@ -37,6 +37,9 @@ void test_stream_chunks_and_reset()
   {
     RobotWakeWord detector;
     TEST_ASSERT_TRUE(detector.begin("Hi StackChan") == Status::READY);
+    detector.reset();
+    TEST_ASSERT_EQUAL_UINT(0, state().resets);
+    TEST_ASSERT_EQUAL_UINT(1, state().creates);
     int16_t frames[640];
     for (int16_t sample = 0; sample < 640; ++sample)
     {
@@ -50,14 +53,17 @@ void test_stream_chunks_and_reset()
     TEST_ASSERT_EQUAL_INT16_ARRAY(frames, state().lastChunk.data(), 512);
 
     detector.reset();
-    TEST_ASSERT_EQUAL_UINT(1, state().resets);
+    TEST_ASSERT_EQUAL_UINT(0, state().resets);
+    TEST_ASSERT_EQUAL_UINT(1, state().destroys);
+    TEST_ASSERT_EQUAL_UINT(2, state().creates);
+    TEST_ASSERT_EQUAL_UINT(1, state().loads);
     TEST_ASSERT_FALSE(detector.detect(frames, 400));
     TEST_ASSERT_EQUAL_UINT(1, state().detections);
     TEST_ASSERT_FALSE(detector.detect(frames + 400, 112));
     TEST_ASSERT_EQUAL_UINT(2, state().detections);
     TEST_ASSERT_EQUAL_INT16_ARRAY(frames, state().lastChunk.data(), 512);
   }
-  TEST_ASSERT_EQUAL_UINT(1, state().destroys);
+  TEST_ASSERT_EQUAL_UINT(2, state().destroys);
   TEST_ASSERT_EQUAL_UINT(1, state().unloads);
 }
 
