@@ -29,10 +29,12 @@ missing model gives a startup diagnostic and leaves tap-to-talk active.
   preparation. Retain command frames after the frame where WakeNet reports a
   match. Discard earlier frames locally. Send command audio only after the
   gateway sends `audio.ready`.
-- Start with a **1,000 ms** gateway preparation deadline for a voice trigger.
-  This leaves room in the existing **64-frame ring of 20 ms frames** for the
-  continuously captured command and queued driver frames. On timeout or buffer
-  exhaustion, cancel the turn and resume detection once cleanup is acknowledged.
+- Use the existing **10,000 ms** gateway preparation deadline. Prior gateway
+  probes measured up to **2.17 seconds** to `audio.ready`. Wake capture uses a
+  **512-frame PSRAM ring of 20 ms frames** with room for the continuously
+  captured command and queued driver frames. Tap capture uses 64 frames. On
+  timeout or buffer exhaustion, cancel the turn and resume detection once
+  cleanup is acknowledged. [Gateway timing evidence](../../plan/gateway-audio-playback.md)
 - Use the existing silence-stop, thinking, and reply flows. Pause detection
   during a voice turn and reply playback. Resume after cleanup and speaker drain.
   Touch keeps its existing behavior, including waking the sleeping face to idle.

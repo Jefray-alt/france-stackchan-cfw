@@ -710,23 +710,24 @@ void test_wake_capture_preserves_post_match_frames_across_ring_wrap()
   M5.Mic.onBegin = [&starts] { ++starts; };
   TEST_ASSERT_TRUE(audio.startWakeMonitoring());
   int16_t match = 1063;
-  for (unsigned frame = 0; frame < 128; ++frame)
+  constexpr size_t lastFrame = RobotAudio::kWakeStreamFrames * 2 - 1;
+  for (size_t frame = 0; frame <= lastFrame; ++frame)
   {
-    M5.Mic.release(frame == 127 ? match : 0);
-    TEST_ASSERT_EQUAL(frame == 127, audio.pollWakeWord(matchesFrame, &match));
+    M5.Mic.release(frame == lastFrame ? match : 0);
+    TEST_ASSERT_EQUAL(frame == lastFrame, audio.pollWakeWord(matchesFrame, &match));
   }
   TEST_ASSERT_TRUE(audio.stageWakeCapture());
   TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
   TEST_ASSERT_FALSE(RobotAudioTestAccess::borrowStream(audio));
-  for (int16_t voice = 2000; voice < 2045; ++voice)
+  for (int16_t voice = 2000; voice < 2499; ++voice)
   {
     frames(audio, 1, voice);
   }
   TEST_ASSERT_NULL(RobotAudioTestAccess::streamFrame(audio));
   TEST_ASSERT_TRUE(audio.promoteWakeCapture());
   TEST_ASSERT_TRUE(RobotAudioTestAccess::borrowStream(audio));
-  audio.update(900);
-  for (int16_t voice = 2000; voice < 2045; ++voice)
+  audio.update(9999);
+  for (int16_t voice = 2000; voice < 2499; ++voice)
   {
     const auto* frame = RobotAudioTestAccess::streamFrame(audio);
     TEST_ASSERT_NOT_NULL(frame);
@@ -739,6 +740,10 @@ void test_wake_capture_preserves_post_match_frames_across_ring_wrap()
   audio.stop();
   RobotAudioTestAccess::releaseStream(audio);
   audio.releasePlaybackProducer();
+
+  TEST_ASSERT_TRUE(audio.startStreaming());
+  frames(audio, RobotAudio::kStreamFrames - 1, 2500);
+  TEST_ASSERT_TRUE(audio.error() == RobotAudio::Error::QUEUE_EXHAUSTED);
 }
 
 void test_wake_capture_cancels_without_reusing_borrowed_slots()
@@ -759,7 +764,7 @@ void test_wake_capture_cancels_without_reusing_borrowed_slots()
     TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
     if (!attach)
     {
-      frames(audio, RobotAudio::kStreamFrames - 1, 2500);
+      frames(audio, RobotAudio::kWakeStreamFrames - 1, 2500);
       assertStatus(audio, RobotAudio::Status::FAILED);
       TEST_ASSERT_TRUE(audio.error() == RobotAudio::Error::QUEUE_EXHAUSTED);
       TEST_ASSERT_NULL(RobotAudioTestAccess::streamFrame(audio));

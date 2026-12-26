@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "esp_partition.h"
 
 // Compile the production controller against boundary fixtures. The transport and
 // renderer use their real declarations; only their hardware/RTOS methods differ.
@@ -55,6 +56,7 @@ namespace
   unsigned touchReactions = 0;
   std::vector<RobotState> displayedStates;
   std::vector<std::string> events;
+  std::vector<int16_t> uploadedFrames;
 }
 
 #include "../../src/RobotController.cpp"
@@ -113,8 +115,9 @@ bool RobotTranscription::poll(Result& result)
   // the real producer/consumer ring; only actual socket/RTOS work is replaced.
   if (pending && borrowed)
   {
-    while (requestedAudio->streamFrame())
+    while (const auto* frame = requestedAudio->streamFrame())
     {
+      uploadedFrames.push_back(frame[0]);
       requestedAudio->releaseStreamFrame();
     }
   }
@@ -181,6 +184,8 @@ void setUp()
   touchReactions = 0;
   displayedStates.clear();
   events.clear();
+  uploadedFrames.clear();
+  WakeNetFixture::state() = WakeNetFixture::State{};
 }
 void tearDown()
 {
@@ -628,6 +633,137 @@ void test_reply_allocation_failure_is_one_diagnostic_and_next_tap_can_retry()
   TEST_ASSERT_TRUE(M5.Mic.running);
 }
 
+void beginWithWakeWord(RobotController& controller)
+{
+  WakeNetFixture::installModel();
+  WakeNetFixture::state().chunkSize = 320;
+  controller.begin("Hi StackChan");
+  controller.update();
+  TEST_ASSERT_TRUE(M5.Mic.running);
+}
+
+void detectWakeWord(RobotController& controller)
+{
+  WakeNetFixture::state().match = true;
+  M5.Mic.release(1000);
+  controller.update();
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::LISTENING), static_cast<int>(displayed));
+}
+
+void test_wake_word_from_sleep_delivers_buffered_command_and_rearms_after_playback()
+{
+  for (bool cleanupFirst : {false, true})
+  {
+    setUp();
+    RobotController controller;
+    unsigned starts = 0;
+    M5.Mic.onBegin = [&starts] { ++starts; };
+    beginWithWakeWord(controller);
+    fakeMillis() += 30000;
+    controller.update();
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::SLEEPING), static_cast<int>(displayed));
+    detectWakeWord(controller);
+    TEST_ASSERT_EQUAL_UINT(1, sessionId);
+    TEST_ASSERT_FALSE(attached);
+    for (int16_t frame = 2000; frame < 2108; ++frame)
+    {
+      fakeMillis() += 20;
+      M5.Mic.release(frame);
+      controller.update();
+      TEST_ASSERT_TRUE(uploadedFrames.empty());
+    }
+    fakeMillis() += 10; // 2,170 ms was measured in the real gateway probe.
+    gatewayReady = true;
+    controller.update();
+    TEST_ASSERT_TRUE(attached);
+    controller.update();
+    TEST_ASSERT_EQUAL_UINT(108, uploadedFrames.size());
+    for (size_t frame = 0; frame < uploadedFrames.size(); ++frame)
+    {
+      TEST_ASSERT_EQUAL_INT16(2000 + frame, uploadedFrames[frame]);
+    }
+    TEST_ASSERT_EQUAL_UINT(1, starts);
+    finishCapture(controller);
+    completeAudioReply(controller, "wake reply", cleanupFirst);
+    TEST_ASSERT_EQUAL_UINT(1, WakeNetFixture::state().detections);
+
+    gatewayReady = false;
+    controller.update();
+    TEST_ASSERT_TRUE(M5.Mic.running);
+    TEST_ASSERT_FALSE(M5.Speaker.running);
+    detectWakeWord(controller);
+    TEST_ASSERT_EQUAL_UINT(2, sessionId);
+  }
+}
+
+void test_wake_preparation_failure_cancels_and_ignores_late_ready()
+{
+  for (bool attachmentFails : {false, true})
+  {
+    setUp();
+    RobotController controller;
+    beginWithWakeWord(controller);
+    detectWakeWord(controller);
+    failAttachment = attachmentFails;
+    fakeMillis() += attachmentFails ? 2170 : 10000;
+    gatewayReady = attachmentFails;
+    controller.update();
+    TEST_ASSERT_TRUE(cancelRequested);
+    TEST_ASSERT_FALSE(attached);
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+    gatewayReady = true;
+    controller.update();
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    TEST_ASSERT_TRUE(uploadedFrames.empty());
+
+    acknowledgeReply(false, "", RobotTranscription::Error::CANCELLED);
+    controller.update();
+    failAttachment = gatewayReady = false;
+    controller.update();
+    TEST_ASSERT_TRUE(M5.Mic.running);
+    detectWakeWord(controller);
+    TEST_ASSERT_EQUAL_UINT(2, sessionId);
+  }
+}
+
+void test_touch_remains_available_with_wake_word_enabled_or_unavailable()
+{
+  for (const char* phrase : {"Hi StackChan", "Hey StackChan", ""})
+  {
+    for (bool installed : {false, true})
+    {
+      setUp();
+      if (installed)
+      {
+        WakeNetFixture::installModel();
+      }
+      RobotController controller;
+      controller.begin(phrase);
+      controller.update();
+      const bool enabled = installed && std::strcmp(phrase, "Hi StackChan") == 0;
+      TEST_ASSERT_EQUAL(enabled, M5.Mic.running);
+      if (enabled)
+      {
+        WakeNetFixture::state().match = true;
+        M5.Mic.release(1000);
+      }
+      M5.Touch.pressed = true;
+      controller.update();
+      TEST_ASSERT_EQUAL_UINT(1, sessionId);
+      TEST_ASSERT_EQUAL_UINT(0, WakeNetFixture::state().detections);
+      TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+      TEST_ASSERT_FALSE(M5.Mic.running);
+      fakeMillis() += 9999;
+      gatewayReady = true;
+      controller.update();
+      TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::LISTENING), static_cast<int>(displayed));
+      TEST_ASSERT_TRUE(attached);
+      TEST_ASSERT_TRUE(M5.Mic.running);
+    }
+  }
+}
+
 int main()
 {
   UNITY_BEGIN();
@@ -643,5 +779,8 @@ int main()
   RUN_TEST(test_legacy_transcript_is_serial_only_and_optional_reply_text_is_not_required);
   RUN_TEST(test_listening_and_watchdog_follow_successful_mic_start_and_attachment);
   RUN_TEST(test_microphone_and_attachment_failures_never_display_listening);
+  RUN_TEST(test_wake_word_from_sleep_delivers_buffered_command_and_rearms_after_playback);
+  RUN_TEST(test_wake_preparation_failure_cancels_and_ignores_late_ready);
+  RUN_TEST(test_touch_remains_available_with_wake_word_enabled_or_unavailable);
   return UNITY_END();
 }

@@ -34,7 +34,7 @@ bool RobotAudio::startStreaming()
 
 bool RobotAudio::startWakeMonitoring()
 {
-  if (playbackProducerBorrowed || !startCapture(true))
+  if (playbackProducerBorrowed || !startCapture(true, kWakeStreamFrames))
   {
     return false;
   }
@@ -55,7 +55,7 @@ bool RobotAudio::pollWakeWord(bool (*detect)(void*, const int16_t*, size_t), voi
   const uint32_t available = completedFrames.load(std::memory_order_acquire);
   for (unsigned i = 0; i < kFramesPerPoll && processedFrames != available; ++i)
   {
-    const auto* frame = ring + (processedFrames % kStreamFrames) * kFrameSamples;
+    const auto* frame = streamFrameAt(processedFrames);
     wakeWordMatched = detect(context, frame, kFrameSamples);
     ++processedFrames;
     classifiedFrames.store(processedFrames, std::memory_order_release);
@@ -99,7 +99,7 @@ bool RobotAudio::hasEmptyReplyReservation() const
       && !queuedSpeakerStarted;
 }
 
-bool RobotAudio::startCapture(bool stream)
+bool RobotAudio::startCapture(bool stream, size_t streamFrames)
 {
   // A request may reserve reply storage before its ready handshake/capture.
   // Only its initial, still-empty streaming capture may enter that reservation.
@@ -120,17 +120,29 @@ bool RobotAudio::startCapture(bool stream)
   }
 
   streaming = stream;
-  int16_t*& buffer = stream ? ring : samples;
-  if (!buffer)
+  if (stream && allocatedStreamFrames < streamFrames)
   {
-    buffer = static_cast<int16_t*>(heap_caps_malloc(
-        stream ? kStreamBytes : kMaxSampleCount * sizeof(int16_t),
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!buffer)
+    auto* expanded = static_cast<int16_t*>(heap_caps_malloc(
+        streamFrames * kFrameSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!expanded)
+    {
+      return fail(Error::BUFFER_ALLOCATION);
+    }
+    heap_caps_free(ring);
+    ring = expanded;
+    allocatedStreamFrames = streamFrames;
+  }
+  if (!stream && !samples)
+  {
+    samples = static_cast<int16_t*>(heap_caps_malloc(
+        kMaxSampleCount * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!samples)
     {
       return fail(Error::BUFFER_ALLOCATION);
     }
   }
+  streamCapacityFrames = streamFrames;
+  int16_t* buffer = stream ? ring : samples;
 
   if (!M5.Mic.begin())
   {
@@ -166,6 +178,11 @@ bool RobotAudio::startCapture(bool stream)
   return true;
 }
 
+int16_t* RobotAudio::streamFrameAt(uint32_t frame) const
+{
+  return ring + (frame & (streamCapacityFrames - 1)) * kFrameSamples;
+}
+
 void RobotAudio::bufferReleased(void* context, void* data, size_t count)
 {
   auto& audio = *static_cast<RobotAudio*>(context);
@@ -177,7 +194,7 @@ void RobotAudio::bufferReleased(void* context, void* data, size_t count)
   if (audio.streaming)
   {
     const uint32_t completed = audio.completedFrames.load(std::memory_order_relaxed);
-    if (data != audio.ring + (completed % kStreamFrames) * kFrameSamples
+    if (data != audio.streamFrameAt(completed)
         || count != kFrameSamples || audio.captureStarting.load(std::memory_order_acquire))
     {
       audio.refillFailed.store(true, std::memory_order_release);
@@ -187,12 +204,12 @@ void RobotAudio::bufferReleased(void* context, void* data, size_t count)
     audio.completedFrames.store(completed + 1, std::memory_order_release);
     const uint32_t occupied = audio.nextQueuedFrame
         - audio.releasedFrames.load(std::memory_order_acquire);
-    if (occupied >= kStreamFrames)
+    if (occupied >= audio.streamCapacityFrames)
     {
       audio.queueExhausted.store(true, std::memory_order_release);
       return;
     }
-    if (!M5.Mic.record(audio.ring + (audio.nextQueuedFrame % kStreamFrames) * kFrameSamples,
+    if (!M5.Mic.record(audio.streamFrameAt(audio.nextQueuedFrame),
             kFrameSamples, kSampleRate, false))
     {
       if (!audio.captureStopping.load(std::memory_order_acquire))
@@ -487,7 +504,7 @@ const int16_t* RobotAudio::streamFrame() const
   {
     return nullptr;
   }
-  return ring + (released % kStreamFrames) * kFrameSamples;
+  return streamFrameAt(released);
 }
 
 void RobotAudio::releaseStreamFrame()
@@ -528,7 +545,7 @@ void RobotAudio::processStreaming()
   const uint32_t available = completedFrames.load(std::memory_order_acquire);
   while (processedFrames != available)
   {
-    const int16_t* frame = ring + (processedFrames % kStreamFrames) * kFrameSamples;
+    const int16_t* frame = streamFrameAt(processedFrames);
     uint32_t energy = 0;
     for (size_t i = 0; i < kFrameSamples; ++i)
     {

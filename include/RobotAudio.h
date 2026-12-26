@@ -56,6 +56,10 @@ public:
 
   static constexpr size_t kStreamFrames = 64;
   static constexpr size_t kStreamBytes = kStreamFrames * kFrameSamples * sizeof(int16_t);
+  static constexpr size_t kWakeStreamFrames = 512;
+  static_assert((kStreamFrames & (kStreamFrames - 1)) == 0
+      && (kWakeStreamFrames & (kWakeStreamFrames - 1)) == 0,
+      "Power-of-two frame counts preserve slot offsets across uint32_t rollover");
   enum class StreamStatus
   {
     CAPTURING,
@@ -63,7 +67,8 @@ public:
     CANCELLED
   };
 
-  // Streaming owns only a reusable 40 KiB ring; record/replay remains bounded.
+  // Tap streaming uses 40 KiB. Wake capture reserves up to 320 KiB in PSRAM
+  // so it can hold command audio through the gateway preparation deadline.
   bool startStreaming();
   bool startWakeMonitoring();
   // Main task only. The detector sees complete frames before they are released.
@@ -139,7 +144,8 @@ private:
   void releaseStreamFrame();
   StreamStatus streamStatus() const { return streamPhase.load(std::memory_order_acquire); }
   bool streamDrained() const;
-  bool startCapture(bool stream);
+  bool startCapture(bool stream, size_t streamFrames = kStreamFrames);
+  int16_t* streamFrameAt(uint32_t frame) const;
   bool hasEmptyReplyReservation() const;
   bool streamCaptureHealthy();
   void processStreaming();
@@ -176,6 +182,8 @@ private:
   void processQueuedPlayback(uint32_t now);
 
   int16_t* ring = nullptr;
+  size_t allocatedStreamFrames = 0; // Main task only; grows once on wake startup.
+  size_t streamCapacityFrames = kStreamFrames; // Fixed while driver or worker owns the ring.
   bool streaming = false;
   bool wakeWordMatched = false; // Main task only; valid until the next poll.
   bool wakeCaptureStaged = false; // Main task only; hold frames before audio.ready.

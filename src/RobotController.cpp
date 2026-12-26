@@ -19,14 +19,75 @@ namespace
   }
 }
 
-void RobotController::begin()
+void RobotController::begin(const char* wakePhrase)
 {
-  // M5.begin() may enable audio; idle owns no active microphone or speaker.
+  // M5.begin() may enable audio before the controller starts its own capture.
   audio.stop();
   stateMachine.begin(millis());
   face.begin();
   face.setState(stateMachine.getState());
   transcription.begin(); // Starts association in the worker without waiting.
+  wakeRetryPending = false;
+  const auto wakeStatus = wakeWord.begin(wakePhrase);
+  wakeEnabled = wakeStatus == RobotWakeWord::Status::READY;
+  switch (wakeStatus)
+  {
+    case RobotWakeWord::Status::UNSUPPORTED_PHRASE:
+      Serial.println("Wake word unavailable: unsupported ROBOT_WAKE_WORD. Tap to talk.");
+      break;
+    case RobotWakeWord::Status::MODEL_UNAVAILABLE:
+      Serial.println("Wake word unavailable: install the Hi StackChan model. Tap to talk.");
+      break;
+    case RobotWakeWord::Status::MODEL_INCOMPATIBLE:
+      Serial.println("Wake word unavailable: incompatible WakeNet model. Tap to talk.");
+      break;
+    case RobotWakeWord::Status::READY:
+    case RobotWakeWord::Status::NOT_REQUESTED:
+      break;
+  }
+}
+
+bool RobotController::pollWakeWord(uint32_t now)
+{
+  if (audio.status() == RobotAudio::Status::MONITORING)
+  {
+    const bool match = audio.pollWakeWord([](void* context, const int16_t* samples, size_t count)
+    {
+      return static_cast<RobotWakeWord*>(context)->detect(samples, count);
+    }, &wakeWord);
+    if (audio.status() == RobotAudio::Status::FAILED)
+    {
+      retryWakeMonitoring(now);
+    }
+    return match;
+  }
+
+  constexpr uint32_t kRetryMs = 1000;
+  if (wakeRetryPending && static_cast<uint32_t>(now - wakeRetryStartedAt) < kRetryMs)
+  {
+    return false;
+  }
+  wakeWord.reset();
+  if (audio.startWakeMonitoring())
+  {
+    wakeRetryPending = false;
+  }
+  else
+  {
+    retryWakeMonitoring(millis());
+  }
+  return false;
+}
+
+void RobotController::retryWakeMonitoring(uint32_t now)
+{
+  if (!wakeRetryPending)
+  {
+    Serial.printf("Wake word microphone unavailable (driver error %d). Tap to talk.\n",
+        static_cast<int>(audio.error()));
+  }
+  wakeRetryPending = true;
+  wakeRetryStartedAt = now;
 }
 
 void RobotController::update()
@@ -57,11 +118,18 @@ void RobotController::update()
   const auto readiness = transcription.readiness();
   const auto activeError = transcription.activeError();
   RobotStateMachine::Inputs inputs;
+  inputs.requestPending = transcription.hasPendingRequest();
+  if (wakeEnabled && !wasPressed && !inputs.requestPending && !hasTranscriptionResult
+      && (previousState == RobotState::IDLE || previousState == RobotState::SLEEPING))
+  {
+    // A tap can be preparing in IDLE, so use transport ownership as well as
+    // the face state. A cleanup result also makes this update ineligible.
+    inputs.wakeWordDetected = pollWakeWord(now);
+  }
   inputs.audioStatus = audio.status();
   inputs.completedFrames = audio.completedFrameCount();
   inputs.lastCompletedFrameAt = audio.lastCompletedFrameAt();
   inputs.transcriptionReady = readiness == RobotTranscription::Readiness::READY;
-  inputs.requestPending = transcription.hasPendingRequest();
   inputs.sessionReady = transcription.captureReady();
   RobotTranscription::Error error = unavailableError(readiness);
   if (hasTranscriptionResult)
@@ -84,8 +152,13 @@ void RobotController::update()
     inputs.resultStatus = RobotStateMachine::ResultStatus::FAILED;
   }
 
-  const bool changed = stateMachine.update(wasPressed, wasThinking ? now : millis(), inputs);
-  applyDecision(changed, error);
+  const uint32_t decisionAt = wasThinking ? now : millis();
+  const bool changed = stateMachine.update(wasPressed, decisionAt, inputs);
+  const bool stageWakeCapture = stateMachine.actions().stageWakeCapture;
+  if (!stageWakeCapture)
+  {
+    applyDecision(changed, error);
+  }
   if (stateMachine.getState() == RobotState::IDLE)
   {
     hasTranscriptionResult = false;
@@ -93,18 +166,37 @@ void RobotController::update()
 
   if (stateMachine.actions().startSession)
   {
-    const auto admission = transcription.startSession(audio, stateMachine.requestId(), now);
-    if (admission != RobotTranscription::Error::NONE)
+    if (stageWakeCapture && !audio.stageWakeCapture())
     {
       inputs = RobotStateMachine::Inputs{};
-      inputs.resultRequestId = stateMachine.requestId();
-      inputs.resultStatus = RobotStateMachine::ResultStatus::FAILED;
-      applyDecision(stateMachine.update(false, millis(), inputs), admission);
+      inputs.audioStatus = RobotAudio::Status::FAILED;
+      applyDecision(stateMachine.update(false, millis(), inputs));
+    }
+    else
+    {
+      if (audio.status() == RobotAudio::Status::MONITORING)
+      {
+        audio.stop(); // Tap admission keeps its existing ready-first capture path.
+      }
+      const auto admission = transcription.startSession(audio, stateMachine.requestId(), decisionAt);
+      if (admission != RobotTranscription::Error::NONE)
+      {
+        inputs = RobotStateMachine::Inputs{};
+        inputs.resultRequestId = stateMachine.requestId();
+        inputs.resultStatus = RobotStateMachine::ResultStatus::FAILED;
+        applyDecision(stateMachine.update(false, millis(), inputs), admission);
+      }
+      else if (stageWakeCapture)
+      {
+        applyDecision(changed);
+      }
     }
   }
-  else if (stateMachine.actions().startRecording)
+  else if (stateMachine.actions().startRecording || stateMachine.actions().promoteWakeCapture)
   {
-    if (!audio.startStreaming())
+    const bool started = stateMachine.actions().promoteWakeCapture
+        ? audio.promoteWakeCapture() : audio.startStreaming();
+    if (!started)
     {
       inputs = RobotStateMachine::Inputs{};
       inputs.audioStatus = RobotAudio::Status::FAILED;
@@ -162,6 +254,9 @@ void RobotController::applyDecision(bool stateChanged,
       break;
     case Failure::PREPARATION_TIMED_OUT:
       Serial.println("Voice session preparation timed out (10 seconds); retry after transport cleanup");
+      break;
+    case Failure::WAKE_PREPARATION_TIMED_OUT:
+      Serial.println("Wake voice session preparation timed out (10 seconds); retry after transport cleanup");
       break;
     case Failure::REPLY_START_TIMED_OUT:
       Serial.println("Reply timed out before playback (30 seconds); retry after transport cleanup");

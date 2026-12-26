@@ -9,7 +9,7 @@ class RobotWakeWord
 public:
   enum class Status
   {
-    DISABLED,
+    NOT_REQUESTED,
     READY,
     UNSUPPORTED_PHRASE,
     MODEL_UNAVAILABLE,

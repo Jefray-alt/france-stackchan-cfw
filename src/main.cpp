@@ -4,6 +4,9 @@
 MascotPlayground playground;
 #else
 #include "RobotController.h"
+#if __has_include("LocalConfig.h")
+#include "LocalConfig.h"
+#endif
 RobotController robot;
 #endif
 
@@ -21,7 +24,11 @@ void setup()
 #ifdef MASCOT_PLAYGROUND
   playground.begin();
 #else
+#ifdef ROBOT_WAKE_WORD
+  robot.begin(ROBOT_WAKE_WORD);
+#else
   robot.begin();
+#endif
   Serial.println("Robot initialized");
 #endif
 }

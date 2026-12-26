@@ -686,6 +686,60 @@ void test_thinking_deadline_wins_over_late_playback_at_boundary()
   }
 }
 
+void test_wake_trigger_from_sleep_and_touch_priority()
+{
+  for (bool touch : {false, true})
+  {
+    machine.begin(0);
+    TEST_ASSERT_TRUE(machine.update(false, 30000, {}));
+    assertState(RobotState::SLEEPING);
+    Inputs inputs;
+    inputs.wakeWordDetected = true;
+    TEST_ASSERT_TRUE(machine.update(touch, 30020, inputs));
+    TEST_ASSERT_EQUAL(!touch, machine.actions().startSession);
+    TEST_ASSERT_EQUAL(!touch, machine.actions().stageWakeCapture);
+    TEST_ASSERT_EQUAL_UINT(touch ? 0 : 1, machine.requestId());
+    assertState(touch ? RobotState::IDLE : RobotState::LISTENING);
+  }
+
+  machine.begin(0);
+  machine.update(false, 30000, {});
+  Inputs offline;
+  offline.wakeWordDetected = true;
+  offline.transcriptionReady = false;
+  TEST_ASSERT_TRUE(machine.update(false, 30020, offline));
+  assertState(RobotState::IDLE);
+  assertFailure(Failure::TRANSCRIPTION_UNAVAILABLE);
+  TEST_ASSERT_FALSE(machine.actions().startSession);
+}
+
+void test_wake_readiness_deadline_across_rollover()
+{
+  const uint32_t triggeredAt = UINT32_MAX - 500;
+  for (uint32_t wait : {9999u, 10000u})
+  {
+    machine.begin(triggeredAt);
+    Inputs wake;
+    wake.wakeWordDetected = true;
+    TEST_ASSERT_TRUE(machine.update(false, triggeredAt, wake));
+    assertState(RobotState::LISTENING);
+    Inputs ready = audio(AudioStatus::RECORDING);
+    ready.sessionReady = true;
+    ready.requestPending = true;
+    machine.update(false, triggeredAt + wait, ready);
+    TEST_ASSERT_EQUAL(wait == 9999, machine.actions().promoteWakeCapture);
+    TEST_ASSERT_FALSE(machine.actions().startRecording);
+    assertState(wait == 9999 ? RobotState::LISTENING : RobotState::IDLE);
+    assertFailure(wait == 9999 ? Failure::NONE : Failure::WAKE_PREPARATION_TIMED_OUT);
+    if (wait == 9999)
+    {
+      machine.captureAttached(triggeredAt + wait);
+      machine.update(false, triggeredAt + wait + 999, {});
+      assertState(RobotState::LISTENING);
+    }
+  }
+}
+
 int main()
 {
   UNITY_BEGIN();
@@ -717,5 +771,7 @@ int main()
   RUN_TEST(test_repeated_sleep_wake_requires_a_fresh_recording_press);
   RUN_TEST(test_all_completion_and_failure_paths_refresh_idle_clock);
   RUN_TEST(test_begin_resets_actions_failures_ids_and_uses_current_uptime);
+  RUN_TEST(test_wake_trigger_from_sleep_and_touch_priority);
+  RUN_TEST(test_wake_readiness_deadline_across_rollover);
   return UNITY_END();
 }

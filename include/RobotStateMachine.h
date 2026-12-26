@@ -35,6 +35,7 @@ public:
     PLAYBACK_FAILED,
     TRANSCRIPTION_FAILED,
     PREPARATION_TIMED_OUT,
+    WAKE_PREPARATION_TIMED_OUT,
     REPLY_START_TIMED_OUT
   };
 
@@ -46,6 +47,7 @@ public:
     bool transcriptionReady = true;
     bool requestPending = false;
     bool sessionReady = false;
+    bool wakeWordDetected = false;
     ResultStatus resultStatus = ResultStatus::NONE;
     uint32_t resultRequestId = 0;
   };
@@ -54,6 +56,8 @@ public:
   {
     bool startSession = false;
     bool startRecording = false;
+    bool stageWakeCapture = false;
+    bool promoteWakeCapture = false;
     bool captureFinished = false;
     Completion completion = Completion::NONE;
   };
@@ -66,7 +70,7 @@ public:
   }
   bool update(bool wasPressed, uint32_t now, const Inputs& inputs);
   // Main acknowledges successful microphone startup and stream attachment.
-  // Until this point the ready-triggered startRecording action keeps IDLE.
+  // Touch stays IDLE until attachment; wake capture is already LISTENING.
   bool captureAttached(uint32_t now);
   const Actions& actions() const { return requestedActions; }
   Failure failure() const { return currentFailure; }
@@ -74,9 +78,15 @@ public:
   uint32_t requestId() const { return activeRequestId; }
 
 private:
+  static constexpr uint32_t kPreparationTimeoutMs = 10000;
+  static_assert((RobotAudio::kWakeStreamFrames - 2) * RobotAudio::kFrameSamples * 1000
+          > kPreparationTimeoutMs * RobotAudio::kSampleRate,
+      "Wake capture must retain the preparation window with two driver slots queued");
+
   RobotState state = RobotState::IDLE;
   uint32_t lastStateChange = 0;
   bool preparing = false;
+  bool preparingFromWake = false;
   bool startingCapture = false;
   uint32_t preparationStartedAt = 0;
   uint32_t activeRequestId = 0;

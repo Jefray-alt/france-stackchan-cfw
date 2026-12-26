@@ -198,3 +198,12 @@ minimum internal heap,
 PSRAM use, repeated Wi-Fi loss/recovery, long stalls, touch, blink and sleep/wake
 remain device checks in docs/plan/websocket-transcription.md. No device upload
 is part of these commands, and a build does not prove hardware behavior.
+
+Wake-word tests use the real adapter with SDK boundary fixtures. They check
+phrase selection, missing or malformed model headers, PCM chunk boundaries and
+model cleanup. Audio and controller tests exercise continuous capture across
+the wake-to-WebSocket transition, ordered frames after a delayed audio.ready,
+failure and cleanup, timeout rollover, and tap-to-talk with the detector enabled
+or unavailable. The fixtures feed deterministic matches. Check acoustic
+recognition, microphone continuity and timing on the CoreS3 using the
+on-device wake-word checklist in docs/roadmap.md.

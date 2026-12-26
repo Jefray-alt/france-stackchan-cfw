@@ -137,17 +137,28 @@ network and speaker progress watchdogs replace that deadline. Failures print one
 diagnostic, stop playback and return idle. Late results
 are discarded, and a new distinct tap is required after worker cleanup.
 
-### Gateway and local configuration
+### Say “Hi StackChan”
 
-This firmware requires the existing WebSocket gateway at pinned revision
-`9915cd74b0e347e6be821bd8a80a7c678f8057bc`, its internet connection, and an
-`OPENAI_API_KEY` on the gateway host. Follow its
-[server setup](https://github.com/Jefray-alt/stackchan-http-gateway-node/blob/9915cd74b0e347e6be821bd8a80a7c678f8057bc/server/README.md),
-install its packages and set the key in the gateway environment before starting
-it. The voice endpoint is `/v1/voice`; the gateway resamples PCM to 24 kHz and uses
-OpenAI Realtime for the voice reply. Permit inbound TCP on the selected gateway port.
-The bundled [HTTP Whisper backend](backend/README.md) remains a legacy test
-service and cannot serve this firmware's WebSocket sessions.
+Install the model below and add the wake-word setting to `include/LocalConfig.h`
+before building and uploading.
+
+```cpp
+#define ROBOT_WAKE_WORD "Hi StackChan"
+```
+
+Say “Hi StackChan, tell me a joke” while the face is idle or sleeping. The
+listening pose appears when the CoreS3 accepts the wake phrase. The microphone
+keeps capturing while the WebSocket session opens. Only command audio after
+the detected frame is eligible to stream, starting after `audio.ready`.
+The gateway has ten seconds to become ready for a wake-word turn. If it times
+out, retry once the face returns to idle and the connection has recovered.
+Detection resumes after the voice turn and speaker playback finish.
+
+Tap-to-talk remains available with the wake word enabled. A tap on the sleeping
+face wakes it to idle and the next tap starts a turn. Leave `ROBOT_WAKE_WORD`
+unset or empty for tap-to-talk only. A different phrase needs a compatible model
+and firmware support for that phrase. If the configured phrase or model is
+unavailable, Serial reports the issue and tap-to-talk remains available.
 
 ### Wake word model setup
 
@@ -169,7 +180,17 @@ firmware, partition table and model at `0xFA0000`. The new partition layout
 reduces SPIFFS by 320 KiB. Back up any SPIFFS data from other firmware before
 switching layouts. Firmware builds also work without the optional image.
 
-### Wi-Fi and gateway settings
+### Gateway and local configuration
+
+This firmware requires the existing WebSocket gateway at pinned revision
+`9915cd74b0e347e6be821bd8a80a7c678f8057bc`, its internet connection, and an
+`OPENAI_API_KEY` on the gateway host. Follow its
+[server setup](https://github.com/Jefray-alt/stackchan-http-gateway-node/blob/9915cd74b0e347e6be821bd8a80a7c678f8057bc/server/README.md),
+install its packages and set the key in the gateway environment before starting
+it. The voice endpoint is `/v1/voice`; the gateway resamples PCM to 24 kHz and uses
+OpenAI Realtime for the voice reply. Permit inbound TCP on the selected gateway port.
+The bundled [HTTP Whisper backend](backend/README.md) remains a legacy test
+service and cannot serve this firmware's WebSocket sessions.
 
 Copy the example only when creating your local configuration:
 

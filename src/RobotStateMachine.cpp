@@ -6,6 +6,7 @@ void RobotStateMachine::begin(uint32_t now)
   lastStateChange = now;
   activeRequestId = 0;
   preparing = false;
+  preparingFromWake = false;
   startingCapture = false;
   lastCaptureProgressAt = now;
   lastCompletedFrames = 0;
@@ -28,6 +29,7 @@ bool RobotStateMachine::setState(RobotState newState, uint32_t now)
 bool RobotStateMachine::fail(Failure failure, uint32_t now)
 {
   preparing = false;
+  preparingFromWake = false;
   startingCapture = false;
   currentFailure = failure;
   // Failed idle admission also refreshes inactivity without a face transition.
@@ -42,6 +44,7 @@ bool RobotStateMachine::captureAttached(uint32_t now)
     return false;
   }
   preparing = false;
+  preparingFromWake = false;
   startingCapture = false;
   lastCaptureProgressAt = now;
   lastCompletedFrames = 0;
@@ -55,22 +58,24 @@ bool RobotStateMachine::update(bool wasPressed, uint32_t now, const Inputs& inpu
 
   if (preparing)
   {
-    if (!startingCapture && static_cast<uint32_t>(now - preparationStartedAt) >= 10000)
+    if (!startingCapture && static_cast<uint32_t>(now - preparationStartedAt) >= kPreparationTimeoutMs)
     {
-      return fail(Failure::PREPARATION_TIMED_OUT, now);
+      return fail(preparingFromWake ? Failure::WAKE_PREPARATION_TIMED_OUT
+          : Failure::PREPARATION_TIMED_OUT, now);
     }
     if (inputs.resultRequestId == activeRequestId && inputs.resultStatus != ResultStatus::NONE)
     {
       return fail(Failure::TRANSCRIPTION_FAILED, now);
     }
-    if (startingCapture && inputs.audioStatus == RobotAudio::Status::FAILED)
+    if ((startingCapture || preparingFromWake) && inputs.audioStatus == RobotAudio::Status::FAILED)
     {
       return fail(Failure::CAPTURE_FAILED, now);
     }
     if (!startingCapture && inputs.sessionReady)
     {
       startingCapture = true;
-      requestedActions.startRecording = true;
+      requestedActions.startRecording = !preparingFromWake;
+      requestedActions.promoteWakeCapture = preparingFromWake;
     }
     return false;
   }
@@ -168,14 +173,16 @@ bool RobotStateMachine::update(bool wasPressed, uint32_t now, const Inputs& inpu
     return false;
   }
 
-  if (state == RobotState::SLEEPING)
+  if (state == RobotState::SLEEPING && wasPressed)
   {
-    return wasPressed ? setState(RobotState::IDLE, now) : false;
+    return setState(RobotState::IDLE, now);
   }
 
-  // A late acknowledgment can release the old ring, but its coincident press
-  // is still a busy press. A new distinct press is required after cleanup.
-  if (wasPressed && !inputs.requestPending && inputs.resultStatus == ResultStatus::NONE)
+  // A late acknowledgment can release the old ring. A coincident trigger is
+  // still busy, so wait for a distinct trigger after cleanup.
+  const bool wakeTriggered = inputs.wakeWordDetected && !wasPressed;
+  if ((wasPressed || wakeTriggered) && !inputs.requestPending
+      && inputs.resultStatus == ResultStatus::NONE)
   {
     if (!inputs.transcriptionReady)
     {
@@ -186,11 +193,13 @@ bool RobotStateMachine::update(bool wasPressed, uint32_t now, const Inputs& inpu
       ++activeRequestId;
     }
     preparing = true;
+    preparingFromWake = wakeTriggered;
     startingCapture = false;
     preparationStartedAt = now;
     lastStateChange = now;
     requestedActions.startSession = true;
-    return false;
+    requestedActions.stageWakeCapture = wakeTriggered;
+    return wakeTriggered && setState(RobotState::LISTENING, now);
   }
 
   if (static_cast<uint32_t>(now - lastStateChange) >= 30000)

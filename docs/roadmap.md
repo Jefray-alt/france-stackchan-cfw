@@ -1,7 +1,6 @@
 # Roadmap
 
-Updated on 2026-12-26 to record the cloud mascot, expression accessories,
-playground, and speaker volume.
+Updated on 2026-12-26 to record on-device wake-word detection.
 This roadmap has no delivery estimates. Future work remains
 subject to the user's priorities.
 
@@ -72,6 +71,26 @@ environments build. CoreS3 checks still cover visual timing and readability,
 panel edges and flicker, frame timing, and alignment between the speaking
 marks and audible playback.
 [Playground controls and device verification](cloud-mascot.md#device-verification)
+
+## Implemented: configurable on-device wake word
+
+`#define ROBOT_WAKE_WORD "Hi StackChan"` in `include/LocalConfig.h` enables the WakeNet
+model on the CoreS3. A match from idle or the sleeping face starts the
+WebSocket voice flow. The microphone retains command frames in a 320 KiB PSRAM
+buffer during the ten-second readiness window. Tap-to-talk remains available.
+Native tests exercise model fallback, capture ordering and ownership, timeout
+recovery, speaker rearming, and touch priority.
+[Model and configuration setup](../README.md#say-hi-stackchan)
+
+CoreS3 validation is pending. Check the start of an immediate command, latency
+to the listening pose, detection in room noise, false triggers during speaker
+playback, Wi-Fi loss and recovery, ring high-water, minimum free internal heap,
+animation timing, and repeated sleep/wake and blink recovery. Check ordinary
+tap-to-talk with the model enabled, absent, and disabled. Verify that gateway
+audio starts after `audio.ready` and that silence-stop and reply playback
+continue to work. Record the flashed revision, test conditions, and results.
+Earlier development Mac probes measured up to 2.17 seconds before readiness.
+[Gateway timing evidence](plan/gateway-audio-playback.md)
 
 ## Remaining verification detail
 

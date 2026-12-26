@@ -89,7 +89,7 @@ RobotWakeWord::Status RobotWakeWord::begin(const char* phrase)
   engine.reset();
   if (!phrase || !*phrase)
   {
-    return Status::DISABLED;
+    return Status::NOT_REQUESTED;
   }
   if (std::strcmp(phrase, kPhrase) != 0)
   {

@@ -16,8 +16,8 @@ void tearDown() {}
 void test_phrase_selection_and_missing_model()
 {
   RobotWakeWord detector;
-  TEST_ASSERT_TRUE(detector.begin(nullptr) == Status::DISABLED);
-  TEST_ASSERT_TRUE(detector.begin("") == Status::DISABLED);
+  TEST_ASSERT_TRUE(detector.begin(nullptr) == Status::NOT_REQUESTED);
+  TEST_ASSERT_TRUE(detector.begin("") == Status::NOT_REQUESTED);
   TEST_ASSERT_TRUE(detector.begin("Hey StackChan") == Status::UNSUPPORTED_PHRASE);
   state().present = false;
   TEST_ASSERT_TRUE(detector.begin("Hi StackChan") == Status::MODEL_UNAVAILABLE);
