@@ -46,6 +46,19 @@ namespace
     }
   }
 
+  void test_touch_smiles_then_reveals_listening_before_expiry()
+  {
+    MascotAnimation animation;
+    animation.onTouch();
+    advance(animation, 12);
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.6f, animation.pose().eyeCurve);
+    animation.setState(MascotState::LISTENING);
+    advance(animation, 45);
+    TEST_ASSERT_TRUE(animation.getState() == MascotState::TOUCHED);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 0, animation.pose().eyeCurve);
+    TEST_ASSERT_GREATER_THAN_FLOAT(1.06f, animation.pose().eyeHeight);
+  }
+
   void test_interruptions_preserve_pose_and_keep_the_new_reaction()
   {
     MascotAnimation animation;
@@ -191,6 +204,7 @@ int main()
   UNITY_BEGIN();
   RUN_TEST(test_touch_expires_to_latest_persistent_state);
   RUN_TEST(test_expiry_uses_wall_time_at_both_speed_extremes);
+  RUN_TEST(test_touch_smiles_then_reveals_listening_before_expiry);
   RUN_TEST(test_interruptions_preserve_pose_and_keep_the_new_reaction);
   RUN_TEST(test_repeated_persistent_requests_preserve_phase);
   RUN_TEST(test_speaking_amplitude_clamps_and_changes_pose);

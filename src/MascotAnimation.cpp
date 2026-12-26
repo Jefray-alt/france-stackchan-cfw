@@ -167,6 +167,8 @@ double MascotAnimation::blinkInterval()
 MascotPose MascotAnimation::target(MascotState state, double elapsed) const
 {
   MascotPose pose;
+  const bool touched = state == MascotState::TOUCHED;
+  const double stateTime = touched ? persistentTime : elapsed;
   const float breath = wave(clock, 0.42);
   pose.y = -3.5f * wave(clock, 0.34);
   pose.scaleX += 0.012f * breath;
@@ -175,7 +177,7 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
   pose.leftLobe = wave(clock + 0.36, 0.42);
   pose.rightLobe = wave(clock - 0.20, 0.42);
 
-  switch (state)
+  switch (touched ? persistent : state)
   {
     case MascotState::IDLE:
     {
@@ -215,7 +217,7 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
     }
     case MascotState::HAPPY:
     {
-      const float bounce = wave(elapsed, 1.26);
+      const float bounce = wave(stateTime, 1.26);
       pose.y -= 17 * std::max(0.0f, bounce);
       pose.scaleX -= 0.09f * bounce;
       pose.scaleY += 0.11f * bounce;
@@ -229,7 +231,7 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
     }
     case MascotState::SLEEPY:
     {
-      const float settle = smooth(static_cast<float>(elapsed) / 1.35f);
+      const float settle = smooth(static_cast<float>(stateTime) / 1.35f);
       const float slowBreath = wave(clock, 0.24);
       pose.y = 22 * settle + 1.6f * slowBreath;
       pose.scaleX = 1 + 0.13f * settle + 0.02f * slowBreath;
@@ -242,7 +244,7 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
     }
     case MascotState::CONFUSED:
     {
-      const float tilt = wave(elapsed + 0.22, 0.54);
+      const float tilt = wave(stateTime + 0.22, 0.54);
       pose.rotation = 0.14f * tilt;
       pose.x = 4 * tilt;
       pose.eyeX = 9 * tilt;
@@ -255,7 +257,7 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
     }
     case MascotState::SURPRISED:
     {
-      const float time = static_cast<float>(elapsed);
+      const float time = static_cast<float>(stateTime);
       const float jump = smooth(time / 0.12f) * std::exp(-2.7f * time);
       pose.y -= 25 * jump + 3;
       pose.scaleX -= 0.09f * jump;
@@ -266,21 +268,25 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
       break;
     }
     case MascotState::TOUCHED:
-    {
-      const float decay = static_cast<float>(std::exp(-2.1 * elapsed));
-      const float wobble = wave(elapsed, 3.5);
-      pose.rotation = 0.16f * decay * wave(elapsed, 2.55);
-      pose.y -= 12 * decay * wobble;
-      pose.scaleX += 0.24f * decay * wobble;
-      pose.scaleY -= 0.23f * decay * wobble;
-      pose.leftLobe += 10 * decay * wave(elapsed - 0.08, 3.5);
-      pose.centerLobe += 7 * decay * wobble;
-      pose.rightLobe += 8 * decay * wave(elapsed + 0.08, 3.5);
-      pose.eyeWidth = 1.52f;
-      pose.eyeHeight = 0.25f;
-      pose.eyeCurve = 0.92f;
-      break;
-    }
+      break; // Touch is layered over the current persistent pose below.
+  }
+
+  if (touched)
+  {
+    const float decay = static_cast<float>(std::exp(-2.15 * elapsed));
+    const float wobble = wave(elapsed, 3.5);
+    pose.rotation += 0.16f * decay * wave(elapsed, 2.55);
+    pose.y -= 12 * decay * wobble;
+    pose.scaleX += 0.24f * decay * wobble;
+    pose.scaleY -= 0.23f * decay * wobble;
+    pose.leftLobe += 10 * decay * wave(elapsed - 0.08, 3.5);
+    pose.centerLobe += 7 * decay * wobble;
+    pose.rightLobe += 8 * decay * wave(elapsed + 0.08, 3.5);
+    // Reveal listening and other persistent cues while the last wobble settles.
+    const float smile = 1 - smooth((static_cast<float>(elapsed) - 0.25f) / 0.44f);
+    pose.eyeWidth += (1.52f - pose.eyeWidth) * smile;
+    pose.eyeHeight += (0.25f - pose.eyeHeight) * smile;
+    pose.eyeCurve += (0.92f - pose.eyeCurve) * smile;
   }
 
   pose.shadowSize = 1 + 0.007f * pose.y;

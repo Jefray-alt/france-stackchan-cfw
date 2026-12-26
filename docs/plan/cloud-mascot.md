@@ -86,7 +86,10 @@ CoreS3 with the relevant firmware and gateway configuration.
 tests, including RGB565 geometry, dirty bounds, and the controller touch hook.
 `pio run -e m5stack-cores3` succeeded with 42,292 bytes reported static RAM
 and a 641,247-byte program image. Inspected a host raster contact sheet of the
-nine states. LCD transfer, touch, and voice coexistence remain device checks.
+nine states. A follow-up layers the jelly reaction over the persistent pose so
+listening can appear while the wobble settles. Native tests then passed 121
+cases and the production image built at 641,423 bytes. LCD transfer, touch, and
+voice coexistence remain device checks.
 
 ### T3. Add the standalone playground and device guide
 
