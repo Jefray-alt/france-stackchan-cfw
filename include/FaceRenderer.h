@@ -32,5 +32,5 @@ private:
   uint32_t updatedAt = 0;
 
   void advance(uint32_t now);
-  void render();
+  bool render();
 };

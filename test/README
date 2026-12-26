@@ -11,7 +11,8 @@ pio if it is not on PATH. PlatformIO downloads its native platform and Unity
 dependency on the first run. No CoreS3 is needed and this command never uploads.
 
 The native build compiles production RobotStateMachine.cpp, RobotAudio.cpp,
-TranscriptionProtocol.cpp and TranscriptionUpload.cpp. It excludes Arduino main,
+TranscriptionProtocol.cpp, TranscriptionUpload.cpp, MascotAnimation.cpp and
+CloudMascotRenderer.cpp. It excludes Arduino main,
 the RobotTranscription RTOS/socket adapter, FaceRenderer and real M5Unified.
 The separate controller-lifecycle fixture compiles production RobotController.cpp
 with real RobotAudio and fixture transport/renderer methods using their real
@@ -20,6 +21,13 @@ include path. TranscriptionUpload uses the same nonblocking I/O interface in the
 real socket worker and native fixtures. They exercise production ring ownership,
 masked WebSocket wire frames, partial-write offsets, bounded receive parsing and
 cancellation, without duplicating those algorithms.
+
+The mascot suite covers reaction expiry at different speeds, state restoration,
+interruptions, repeated requests, listening cues during touch, randomized blink
+intervals, amplitude clamping and interpolation at different frame rates. Raster
+checks exercise the neutral silhouette, eyes and clipping of dirty bounds. The
+native suite does not drive the panel or measure FPS. See the device procedure in
+docs/cloud-mascot.md.
 
 Controller cases use explicit uint32_t timestamps and individual press events.
 Preparation cases call update directly and assert idle/no microphone before

@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated on 2026-11-24 to record user-confirmed tap-to-transcribe on CoreS3.
+Updated on 2026-12-26 to record the cloud mascot firmware and playground.
 This roadmap has no delivery estimates. Future work remains
 subject to the user's priorities.
 
@@ -50,6 +50,14 @@ The user confirmed the flow works on CoreS3 on 2026-11-24. All 34 native cases
 five-second pause settings. Earlier backend validation passed 33 tests, and a
 real ten-second local-model request returned words beyond the old two-second
 cutoff. See the [CoreS3 confirmation and automated evidence](plan/speech-silence-stop.md#cores3-validation-follow-up).
+
+## Implemented: cloud mascot and standalone playground
+
+The default firmware displays procedural cloud expressions during the voice
+lifecycle. A separate offline build exercises all nine states with touch and
+Serial controls. Both builds and the native suite pass. CoreS3 panel behavior,
+touch and voice coexistence, frame timing and available memory remain device
+checks. [Implementation and validation record](plan/cloud-mascot.md)
 
 ## Remaining verification detail
 

@@ -74,16 +74,15 @@ bool FaceRenderer::update()
   // Keep the fractional interval and skip any frames whose deadlines passed.
   frameAt += (elapsed / kFramePeriodUs) * kFramePeriodUs;
   advance(now);
-  render();
-  return true;
+  return render();
 }
 
-void FaceRenderer::render()
+bool FaceRenderer::render()
 {
   const auto bounds = renderer.prepareFrame(animation.pose(), animation.animationTime());
   if (bounds.left >= bounds.right || bounds.top >= bounds.bottom)
   {
-    return;
+    return false;
   }
 
   auto& display = M5.Display;
@@ -111,4 +110,5 @@ void FaceRenderer::render()
     }
   }
   display.endWrite();
+  return true;
 }

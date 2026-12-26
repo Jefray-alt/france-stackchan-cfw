@@ -1,6 +1,6 @@
 # CoreS3 cloud mascot animation
 
-**Status:** In progress.
+**Status:** Implemented. Host and build checks passed. Device checks pending.
 
 **Outcome:** CoreS3 displays an expressive, mouthless cloud throughout the
 existing voice interaction and offers an offline playground for all nine states.
@@ -108,7 +108,15 @@ future expression integration, and on-device verification.
 
 **Proposed commit:** `feat(mascot): add offline animation playground`
 
-**Status and evidence:** Pending approval.
+**Status and evidence:** Self-reviewed. `pio run -e m5stack-cores3 -e mascot-playground`
+succeeded. A temporary host harness compiled the actual playground with stubbed
+Serial, touch, display adapter and clock. It exercised state selection, amplitudes,
+speed, duration parsing, both touch zones, nine-state demo wraparound, and telemetry
+under AddressSanitizer and UndefinedBehaviorSanitizer. `pio test -e native`
+passed 121 tests, including 10 new mascot cases. The device guide covers flash,
+controls, customization and the hardware verification procedure. ELF symbol
+checks confirmed the playground excludes the voice controller and worker, and
+the default image excludes playground methods.
 
 ## Review and validation
 
@@ -117,10 +125,35 @@ future expression integration, and on-device verification.
 - Baseline `pio test -e native` passed all 111 existing tests.
 - Baseline `pio run -e m5stack-cores3` succeeded with 34,884 bytes reported
   static RAM and a 621,527-byte program image.
-- Keep native outcomes, compiler and linker results, and device observations
-  distinct. A build cannot establish visual quality, timing, or responsiveness.
+- Builds used PlatformIO Core 6.2.0, Espressif32 8.0.0, Arduino-ESP32 3.3.12,
+  M5Unified 0.3.0 and M5GFX 0.3.2.
+
+| Build | Reported static RAM | Program image |
+| --- | ---: | ---: |
+| `m5stack-cores3` | 42,292 B | 641,435 B |
+| `mascot-playground` | 35,228 B | 549,919 B |
+| `m5stack-cores3` with dummy gateway configuration in a temporary checkout copy | 74,780 B | 1,140,219 B |
+
+## Acceptance assessment
+
+| Criteria | Evidence |
+| --- | --- |
+| 1. ESP32-S3 build | Both normal environments and the configured voice variant compiled and linked. |
+| 2–3. Specified appearance and nine distinct expressions | Inspected host-rendered RGB565 frames for all nine poses. Native checks confirm neutral size, gradient and eye placement. Physical LCD appearance is pending. |
+| 4–5. Smooth transitions and eye morphs | Body and eye properties interpolate continuously. Native tests exercise mid-motion interruption and compare 30 FPS and 60 FPS time steps. LCD motion is pending. |
+| 6–9. Blink, amplitude, touch reaction and state restoration | Native checks cover variable blink intervals, clamping and deformation, the controller touch hook, reaction expiry and persistent-state changes. Physical touch timing is pending. |
+| 10–11. Time-based updates and reusable memory | Source review confirms elapsed-time animation updates and fixed scanline storage. Device heap readings can verify stability over time. |
+| 12. Flicker | Dirty bounds include the old and new pose, and RGB565 strips are composed before transfer. Check flicker and tearing on the panel. |
+| 13. Playground | Offline image builds. Host command and demo checks pass against simulated inputs. |
+| 14. Existing firmware behavior | Existing 111 native tests pass and configured voice firmware links. Physical voice operation remains pending. |
+| 15. Device performance instrumentation | Playground logs measured completed frames per second, render time, heap and PSRAM. No device measurements were taken. |
+| 16. AI-independent engine | Native animation and raster sources have no AI or network dependencies. The playground builds without the production voice sources. |
 
 ## Handoff
 
-- Record the firmware and documentation paths, commit mapping, assessment
-  against acceptance criteria, and any unverified physical-device checks.
+- T1 `ac9c3e2` implements animation and state tests. T2 `b85ea06` adds rendering
+  and CoreS3 integration. `bee721d` retains listening cues during touch. T3 adds
+  the playground, device guide, and final verification record.
+- See the [device guide](../cloud-mascot.md) for flashing and physical checks.
+  The 30 FPS target, possible 60 FPS operation, panel appearance, actual PSRAM,
+  touch and live voice coexistence remain unmeasured. Hardware was not flashed.

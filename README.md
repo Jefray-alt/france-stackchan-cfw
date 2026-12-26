@@ -1,8 +1,8 @@
 # France Stack-chan firmware
 
 Custom firmware for an M5Stack CoreS3, built with PlatformIO, the Arduino
-framework, and M5Unified. The current source implements a touch-driven face
-with idle, listening, thinking, speaking, and sleeping interaction states. An idle
+framework, and M5Unified. A mouthless cloud mascot animates the idle, listening,
+thinking, speaking, and sleeping interaction states. An idle
 tap opens a fresh WebSocket to the StackChan voice gateway. Speak when the
 listening face appears; its reply plays through the CoreS3 speaker as it arrives.
 Optional reply text appears once as `Assistant:` in Serial.
@@ -20,7 +20,9 @@ observations do not validate this transport migration.
 - `src/RobotTranscription.cpp`: persistent Wi-Fi/socket worker and stream/result handoff.
 - `src/TranscriptionUpload.cpp`: bounded WebSocket upgrade, masked frames and concurrent receive handling.
 - `src/TranscriptionProtocol.cpp`: bounded gateway JSON messages and UTF-8 validation.
-- `src/FaceRenderer.cpp`: face drawing and blink timing.
+- `src/FaceRenderer.cpp`: frame scheduling and RGB565 transfer to M5GFX.
+- `src/CloudMascotRenderer.cpp` and `src/MascotAnimation.cpp`: procedural cloud drawing and state animation.
+- `src/MascotPlayground.cpp`: offline touch and serial controls for all nine mascot states.
 - `include/`: project headers and the shared `RobotState` enum.
 - `lib/`: project-specific libraries; currently contains a placeholder README.
 - `test/`: native Unity controller tests and fixture instructions.
@@ -54,6 +56,10 @@ callback.
 Other dependency versions remain unpinned; record resolved versions when
 investigating differences between machines.
 
+The `mascot-playground` environment builds a standalone animation demo with
+serial state controls, simulated audio, and FPS and memory readings. See the
+[cloud mascot guide](docs/cloud-mascot.md).
+
 ### Upload and serial output
 
 Connect the intended CoreS3 by USB, then list serial ports:
@@ -82,11 +88,12 @@ in `include/RobotState.h`.
 ### Tap to talk
 
 Configure the [StackChan gateway](https://github.com/Jefray-alt/stackchan-http-gateway-node/tree/9915cd74b0e347e6be821bd8a80a7c678f8057bc/server)
-and Wi-Fi as below. Tap while idle and wait for the listening face before
-speaking. The face remains idle and blinking while the worker opens a fresh
+and Wi-Fi as below. Tap while idle and speak when the cloud stretches up and its
+eyes widen. The tap starts a jelly reaction while the worker opens a fresh
 WebSocket and waits for `audio.ready`, with a ten-second total preparation limit.
-It stays idle through microphone startup and ring attachment; only their success
-publishes listening and starts the microphone progress watchdog. Busy taps during preparation, capture, thinking, playback and cleanup are ignored.
+The listening pose and microphone progress watchdog follow successful microphone
+startup and ring attachment. Busy taps during preparation, capture, thinking,
+playback and cleanup animate the cloud while the current voice session continues.
 
 Capture uses signed 16-bit little-endian mono PCM at 16 kHz. Start speaking within
 three seconds; three consecutive seconds of silence after activity ends capture.
