@@ -26,8 +26,7 @@ observations do not validate this transport migration.
 - `include/`: project headers and the shared `RobotState` enum.
 - `lib/`: project-specific libraries; currently contains a placeholder README.
 - `test/`: native Unity controller tests and fixture instructions.
-- `docs/`: planning documents and the development workflow.
-- `.codex/agents/`: implementation coordinator, developer, and reviewer roles.
+- `docs/`: product documentation and past task plans.
 
 ## Development
 
@@ -248,43 +247,13 @@ This uses Unity and compiles the same state helper as the firmware, with no
 device connection or upload. See [test/README](test/README) for fixtures,
 coverage, and hardware limitations. There is no separate lint command.
 
-## Planning and development workflow
+## Development workflow
 
-Read [AGENTS.md](AGENTS.md) and the shared
-[development workflow](docs/agent-workflow.md) before implementation.
+Use the Superpowers plugin for planning, implementation, review, and
+verification. Read [AGENTS.md](AGENTS.md) for firmware, validation, and Git
+conventions.
 
 - [Product brief](docs/product-brief.md): purpose, current boundary, and assumptions.
 - [Feature backlog](docs/feature-backlog.md): observed capabilities and proposed work.
 - [Roadmap](docs/roadmap.md): source implementation status and validation gaps.
-- [Task plans](docs/plan/): focused requirements, decisions, tasks, and evidence.
-- [Plan template](docs/plan/template.md): for medium and large code/configuration
-  changes. Small changes and documentation-only work do not require a plan file.
-
-### Development agents
-
-The project includes the source workflow's three agent roles:
-
-- [implementer](.codex/agents/implementer.toml): coordinates tasks and reviews;
-  retains `gpt-6.1-sol` with `xhigh` reasoning.
-- [developer](.codex/agents/developer.toml): implements the assigned task.
-- [code_reviewer](.codex/agents/code_reviewer.toml): independently reviews it.
-
-Code changes route through the implementer by default. Developer and reviewer
-model settings remain unpinned and are chosen per task. The
-[agent workflow](docs/agent-workflow.md#agent-routing-and-review) describes
-selection, review rounds, and commit authorization. If the new roles are not
-visible in Codex, reload the project or restart Codex before using them; their
-presence on disk does not verify live availability.
-
-## Workflow origin
-
-The planning structure and task/review protocol were adapted from
-[Jefray-alt/doc-ai-node](https://github.com/Jefray-alt/doc-ai-node/tree/dfb48852723950fe559c61e93e4267ab87217c54),
-at commit `dfb48852723950fe559c61e93e4267ab87217c54`. Its root `AGENTS.md`,
-`README.md`, `docs/agent-workflow.md`, `docs/product-brief.md`,
-`docs/feature-backlog.md`, and `docs/roadmap.md` are the source counterparts.
-
-Web application setup guides and completed task histories were replaced by
-firmware guidance and a fresh plan template. The three custom agent TOML files
-were also copied and adapted for firmware validation, local edit preservation,
-and commit authorization. The source's PR-validation skill was not installed.
+- [Past task plans](docs/plan/): requirements, decisions, and validation records.

@@ -1,8 +1,7 @@
 # Feature backlog
 
-This backlog starts from the current firmware. The priority order is proposed,
-not an approved implementation queue. Pick only the outcome requested by the
-user and detail it in a [task plan](plan/template.md).
+This backlog starts from the current firmware and proposes priorities for future
+work.
 
 ## Validated foundation
 
@@ -25,8 +24,7 @@ touch/display/Serial/sleep/wake/blink regression observations remain unrecorded.
 |---|---|---|
 | 5 | Reproducible regression checks | 19 controller, 8 audio and 7 protocol native cases cover current transcription decisions, timing and framing. Detailed device interaction scenarios are listed in the [transcription checklist](plan/tap-to-transcribe.md#t3-connect-tap-recording-to-transcript-results). |
 
-Keep detailed acceptance criteria and any confirmed defects in the active task
-plan. The selected local two-second record/replay milestone is complete with
+The selected local two-second record/replay milestone is complete with
 user-confirmed CoreS3 validation; evidence and limits are in the
 [audio validation record](plan/audio-record-replay.md#hardware-validation-follow-up).
 

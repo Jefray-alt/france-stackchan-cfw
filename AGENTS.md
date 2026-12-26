@@ -1,68 +1,17 @@
-# Project planning and development rules
-
-## Planning documents
-
-- [Product brief](docs/product-brief.md): goals, first milestone, and assumptions.
-- [Feature backlog](docs/feature-backlog.md): capabilities, candidates, and priorities.
-- [Roadmap](docs/roadmap.md): implementation status and validation gaps.
-- `docs/plan/<task>.md`: current requirements, decisions, ordered tasks, and evidence.
-
-Create or update a focused Markdown plan under `docs/plan/` for medium and large
-code or configuration changes. This includes substantive refactors, changes
-across components, and work with significant design decisions or dependencies.
-Small, isolated changes do not require a plan file. Purely documentation changes
-do not require a plan file, regardless of size, unless the user requests one.
-For work without a plan file, state scope, checks, and commit intent briefly in
-the conversation or PR.
-
-When a plan is required, use a descriptive lowercase, hyphenated filename and
-start with [the plan template](docs/plan/template.md). Update the same file as
-scope, decisions, and task status change; do not duplicate detailed requirements
-in the roadmap or backlog.
+# Project development rules
 
 ## Workflow
 
-1. Understand the request and inspect the relevant source and checkout state.
-2. For new product direction, clarify the brief and priorities before coding.
-3. Detail only the current requested outcome and its acceptance criteria.
-4. For medium and large changes, publish ordered tasks and proposed commits in
-   a plan. For small or documentation-only changes, give a brief inline scope
-   and commit intent without creating a plan file.
-5. Present the plan or inline scope to the user and wait for explicit approval
-   before implementation. Publishing a plan, choosing a feature, or clarifying
-   requirements does not count as approval. Record approval in the plan or task
-   brief before routing implementation or starting development agents.
-6. Implement and review one cohesive task at a time, with its tests and docs.
-7. Record validation and limitations; update the roadmap only when a product
-   capability is actually completed.
+Use the Superpowers plugin and follow its applicable skills for planning,
+implementation, review, and verification. Start with `superpowers:using-superpowers`.
 
-Before approval, limit work to inspection, research, and preparing or revising
-the plan. If the scope or approach changes materially, present the revised plan
-and wait for approval again before implementing the affected work.
-
-Follow [the development workflow](docs/agent-workflow.md) for startup checks,
-review, and handoff. For code-change requests, the main session routes work to
-the configured `implementer` after plan approval, passing user requirements,
-decisions, and the approval record. Planning, exploration, and small
-documentation/configuration tasks can remain in the main session. The
-implementer uses fresh `developer` and independent
-`code_reviewer` pairs, one task at a time, without worker delegation.
-
-The roles are configured under `.codex/agents/`. Describe independent review
-accurately; self-review is not independent review. If a required configured role
-or selected model is unavailable, report the limitation and stop routed code
-implementation instead of silently substituting one. Installing or editing
-role files does not prove that the current session has loaded them.
+Use the [product brief](docs/product-brief.md) and [feature backlog](docs/feature-backlog.md)
+for product context. Update the [roadmap](docs/roadmap.md) when a product capability
+is complete and record any remaining validation gaps.
 
 ## Scope and local changes
 
-- Keep each plan focused on one outcome; defer unrelated fixes and features.
-- Judge scope from the plan's outcomes, complexity, dependencies, and validation
-  needs. Line estimates across code, tests, and docs may be rough and are only
-  a planning hint; there is no line-count limit or accuracy requirement.
-  When the plan looks large, flag that to the user and recommend a more
-  contained outcome. This recommendation is advisory, not a size-based gate.
-- Do not expand the agreed product scope or start the next feature automatically.
+- Keep changes focused on the requested product outcome.
 - Preserve existing user edits. Work alongside unrelated changes when safely
   isolated; stop for overlapping changes, merge conflicts, or ambiguous ownership.
 - Do not stash, discard, stage, or commit someone else's work to satisfy a guard.
@@ -91,9 +40,7 @@ role files does not prove that the current session has loaded them.
 
 - For firmware changes, run `pio run -e m5stack-cores3` and relevant behavior
   checks. A build is not proof of device behavior.
-- For a testable behavior change, first demonstrate a meaningful failing test
-  when practical, then pass it with the implementation. Use focused timing or
-  state tests where they add value; do not create tests that mirror the code.
+- Use focused timing or state tests where they add value.
 - Run `pio test -e native` for controller state/timing tests; see
   [test/README](test/README) for fixtures and host limitations. There is no
   separate lint command. Record hardware checks for behavior outside host tests.
