@@ -8,7 +8,8 @@
 
 namespace
 {
-  constexpr uint8_t kSpeakerVolume = 255;
+  constexpr uint8_t kSpeakerVolume = 204; // 80% on M5Unified's 0–255 scale.
+  constexpr uint8_t kSpeakerChannelVolume = 255;
   constexpr uint8_t kPlaybackChannel = 0;
 }
 
@@ -267,8 +268,8 @@ bool RobotAudio::beginSpeaker()
       (static_cast<uint64_t>(config.dma_buf_count) + 1) * config.dma_buf_len * 2;
   drainDurationMs = (tailSamples * 1000 + config.sample_rate - 1) / config.sample_rate;
   M5.Speaker.setVolume(kSpeakerVolume);
-  M5.Speaker.setAllChannelVolume(kSpeakerVolume);
-  M5.Speaker.setChannelVolume(kPlaybackChannel, kSpeakerVolume);
+  M5.Speaker.setAllChannelVolume(kSpeakerChannelVolume);
+  M5.Speaker.setChannelVolume(kPlaybackChannel, kSpeakerChannelVolume);
   if (!M5.Speaker.begin())
   {
     return fail(Error::SPEAKER_START);

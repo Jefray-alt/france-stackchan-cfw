@@ -268,7 +268,7 @@ void tick(RobotAudio& audio, uint32_t now)
   audio.update(now);
 }
 
-void test_reply_prebuffer_short_reply_and_maximum_volume_each_turn()
+void test_reply_prebuffer_short_reply_and_volume_each_turn()
 {
   RobotAudio audio;
   TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
@@ -289,7 +289,7 @@ void test_reply_prebuffer_short_reply_and_maximum_volume_each_turn()
     TEST_ASSERT_FALSE(request.stereo);
     TEST_ASSERT_EQUAL_UINT(1, request.repeat);
     TEST_ASSERT_EQUAL_UINT(0, request.channel);
-    TEST_ASSERT_EQUAL_UINT(255, request.masterVolume);
+    TEST_ASSERT_EQUAL_UINT(204, request.masterVolume);
     TEST_ASSERT_EQUAL_UINT(255, request.channelVolume);
   }
   audio.stop();
@@ -306,7 +306,7 @@ void test_reply_prebuffer_short_reply_and_maximum_volume_each_turn()
   tick(audio, 101);
   TEST_ASSERT_EQUAL_UINT(1, M5.Speaker.queued.size());
   TEST_ASSERT_EQUAL_UINT(7, M5.Speaker.queued.front().count);
-  TEST_ASSERT_EQUAL_UINT(255, M5.Speaker.queued.front().masterVolume);
+  TEST_ASSERT_EQUAL_UINT(204, M5.Speaker.queued.front().masterVolume);
   TEST_ASSERT_EQUAL_UINT(255, M5.Speaker.queued.front().channelVolume);
   TEST_ASSERT_EQUAL_UINT(1, fakeHeap().allocations);
   audio.releasePlaybackProducer();
@@ -680,7 +680,7 @@ int main()
   RUN_TEST(test_slow_updates_discard_tail_and_join_before_clip_is_visible);
   RUN_TEST(test_empty_driver_queue_waits_for_delayed_final_release_callback);
   RUN_TEST(test_allocation_and_driver_failures_release_ownership_for_retry);
-  RUN_TEST(test_reply_prebuffer_short_reply_and_maximum_volume_each_turn);
+  RUN_TEST(test_reply_prebuffer_short_reply_and_volume_each_turn);
   RUN_TEST(test_reply_backpressure_waits_for_pointer_release_and_final_dma_tail);
   RUN_TEST(test_reply_underrun_rebuffers_and_finished_tail_resumes_in_order);
   RUN_TEST(test_reply_long_producer_wrap_preserves_order_with_fixed_storage);

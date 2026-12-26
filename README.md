@@ -105,8 +105,9 @@ messages. Playback starts after 200 ms of PCM, or at `response.done` for a short
 reply. The face shows speaking from the first speaker block through underrun,
 rebuffering and final DMA drain. It returns idle only after `response.done`,
 speaker completion and worker cleanup. Replies have no total duration cap.
-Master and playback channel volume are set to the maximum value, `255`, before
-each reply.
+Playback sets the master speaker volume to 80% (`204` on M5Unified's 0–255
+scale) and leaves the playback channel at full gain. The setting is
+`kSpeakerVolume` in `src/RobotAudio.cpp`.
 
 The optional `assistant.transcript` prints once as `Assistant: <text>` after
 successful playback. An older gateway's terminal `transcript` is still accepted
@@ -232,7 +233,7 @@ and linking only. On authorized CoreS3 hardware, check delayed readiness,
 tap-to-listening latency, capture upload before capture ends, normal/quiet taps,
 Wi-Fi recovery, stalls, overflow, repeated presses, sleep/wake and blink recovery.
 Measure capture/reply ring high-water and free internal heap over repeated
-sessions. Also check first PCM to audible playback, 24 kHz pitch, maximum volume,
+sessions. Also check first PCM to audible playback, 24 kHz pitch, speaker loudness,
 final words, a reply beyond 60 seconds, brief underrun, busy touches during drain
 and repeated successful turns after errors. Native tests and builds do not
 establish audible continuity or actual speaker volume.

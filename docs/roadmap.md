@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated on 2026-12-26 to record the cloud mascot firmware and playground.
+Updated on 2026-12-26 to record the cloud mascot firmware, playground, and speaker volume.
 This roadmap has no delivery estimates. Future work remains
 subject to the user's priorities.
 
@@ -60,6 +60,10 @@ touch and voice coexistence, frame timing and available memory remain device
 checks. [Implementation and validation record](plan/cloud-mascot.md)
 
 ## Remaining verification detail
+
+Playback now uses 80% master speaker volume for voice replies and local replay.
+Native tests check the setting on successive replies. Listening on CoreS3 is
+still needed to confirm loudness and clarity.
 
 Device evidence is user-reported. The exact flashed revision, Serial logs,
 cycle counts, and per-scenario results for clip tails, busy touches, sleep/wake,
