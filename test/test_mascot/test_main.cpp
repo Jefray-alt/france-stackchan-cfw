@@ -332,7 +332,7 @@ namespace
     renderer.begin(320, 240);
     MascotPose pose;
     pose.sleepSymbols = 1;
-    renderer.prepareFrame(pose, 0.4375);
+    renderer.prepareFrame(pose, 0.525);
     const int small = countAccentPixels(renderer, 234, 47, 252, 64);
     const int medium = countAccentPixels(renderer, 252, 26, 270, 46);
     const int large = countAccentPixels(renderer, 270, 7, 290, 26);
@@ -348,22 +348,23 @@ namespace
     MascotPose pose;
     pose.sleepSymbols = 1;
     constexpr uint16_t cream = 0xff9c;
+    constexpr double cycle = 3.0;
 
-    renderer.prepareFrame(pose, 0.35);
+    renderer.prepareFrame(pose, 0.14 * cycle);
     const int small = countAccentPixels(renderer, 235, 49, 252, 65, cream);
     TEST_ASSERT_GREATER_THAN_INT(0, small);
 
-    renderer.prepareFrame(pose, 1.70);
+    renderer.prepareFrame(pose, 0.68 * cycle);
     const int large = countAccentPixels(renderer, 260, 18, 282, 39, cream);
     TEST_ASSERT_GREATER_THAN_INT(2 * small, large);
 
-    renderer.prepareFrame(pose, 2.30);
+    renderer.prepareFrame(pose, 0.92 * cycle);
     TEST_ASSERT_GREATER_THAN_INT(0, countAccentPixels(renderer, 277, 1, 295, 22));
     TEST_ASSERT_EQUAL_INT(0, countAccentPixels(renderer, 277, 1, 295, 22, cream));
-    renderer.prepareFrame(pose, 2.48);
+    renderer.prepareFrame(pose, 0.992 * cycle);
     TEST_ASSERT_EQUAL_INT(0, countAccentPixels(renderer, 277, 1, 295, 22));
 
-    renderer.prepareFrame(pose, 2.85);
+    renderer.prepareFrame(pose, 1.14 * cycle);
     TEST_ASSERT_EQUAL_INT(small, countAccentPixels(renderer, 235, 49, 252, 65, cream));
   }
 

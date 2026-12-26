@@ -332,12 +332,13 @@ void CloudMascotRenderer::buildMarks(const MascotPose& pose, const Transform& tr
 
   if (pose.sleepSymbols >= kVisibleOpacity)
   {
+    constexpr double kSleepCycleSeconds = 3.0;
     constexpr Point z[] = {{-0.35f, -0.4f}, {0.35f, -0.4f},
         {-0.35f, 0.4f}, {0.35f, 0.4f}};
     for (int i = 0; i < 3; ++i)
     {
       // All three Zs travel the same path, one third of a cycle apart.
-      const float phase = std::fmod(time / 2.5 + i / 3.0, 1.0);
+      const float phase = std::fmod(time / kSleepCycleSeconds + i / 3.0, 1.0);
       const float fade = ease(phase / 0.13f) * (1 - ease((phase - 0.72f) / 0.28f));
       const Point center = transform(76 + 50 * phase, -49 - 55 * phase);
       const float size = (7 + 14 * phase) * scale;
