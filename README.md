@@ -149,6 +149,28 @@ OpenAI Realtime for the voice reply. Permit inbound TCP on the selected gateway 
 The bundled [HTTP Whisper backend](backend/README.md) remains a legacy test
 service and cannot serve this firmware's WebSocket sessions.
 
+### Wake word model setup
+
+The optional CoreS3 WakeNet model goes in `models/srmodels.bin`. Download the
+pinned image and check its SHA-256 before building or uploading.
+
+```sh
+mkdir -p models
+curl -fL https://raw.githubusercontent.com/74th/ESP-SR-For-M5Unified/95903511e4c011b778a4469ffe05be58ea2350b1/examples/HiStackChanWakeUpWord/srmodels.bin -o models/srmodels.bin
+shasum -a 256 models/srmodels.bin
+```
+
+The expected checksum is
+`ad606ae10c2af09b29fba9a9fd99cc81a9dfb884f4b12646e93629bad316963e`.
+The image is an Espressif model for the ESP32-S3. See the [upstream license](https://github.com/espressif/esp-sr/blob/master/LICENSE).
+
+When the image is present, `pio run -e m5stack-cores3 -t upload` flashes the
+firmware, partition table and model at `0xFA0000`. The new partition layout
+reduces SPIFFS by 320 KiB. Back up any SPIFFS data from other firmware before
+switching layouts. Firmware builds also work without the optional image.
+
+### Wi-Fi and gateway settings
+
 Copy the example only when creating your local configuration:
 
 ```sh

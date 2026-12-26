@@ -7,3 +7,5 @@ backend/.env
 backend/.local/
 
 include/LocalConfig.h
+
+models/srmodels.bin
