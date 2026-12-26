@@ -197,6 +197,194 @@ namespace
       TEST_ASSERT_EQUAL_HEX16(CloudMascotRenderer::backgroundColor(), pixel);
     }
   }
+
+  int countAccentPixels(CloudMascotRenderer& renderer, int left, int top, int right, int bottom,
+      uint16_t color = 0)
+  {
+    uint16_t row[320];
+    int count = 0;
+    for (int y = top; y < bottom; ++y)
+    {
+      renderer.drawRow(row, left, y, right - left);
+      for (int x = 0; x < right - left; ++x)
+      {
+        count += color ? row[x] == color : row[x] != CloudMascotRenderer::backgroundColor();
+      }
+    }
+    return count;
+  }
+
+  void test_excitement_fans_out_in_the_upper_right_and_follows_the_cloud()
+  {
+    CloudMascotRenderer renderer;
+    renderer.begin(320, 240);
+    MascotPose pose;
+    pose.excitement = 1;
+    const auto initial = renderer.prepareFrame(pose, 0);
+    constexpr uint16_t cream = 0xff9c; // #FFF1E7 in RGB565
+    TEST_ASSERT_GREATER_THAN_INT(0, countAccentPixels(renderer, 232, 26, 244, 61, cream));
+    TEST_ASSERT_GREATER_THAN_INT(0, countAccentPixels(renderer, 245, 26, 256, 61, cream));
+    TEST_ASSERT_GREATER_THAN_INT(0, countAccentPixels(renderer, 257, 26, 278, 66, cream));
+    TEST_ASSERT_EQUAL_INT(0, countAccentPixels(renderer, 55, 47, 81, 75));
+    const int initialPixels = countAccentPixels(renderer, 230, 20, 280, 65);
+
+    pose.excitement = 0.45f;
+    renderer.prepareFrame(pose, 0);
+    const int emergingPixels = countAccentPixels(renderer, 230, 20, 280, 65);
+    TEST_ASSERT_GREATER_THAN_INT(0, emergingPixels);
+    TEST_ASSERT_LESS_THAN_INT(initialPixels, emergingPixels);
+
+    pose.excitement = 1;
+    pose.x += 12;
+    pose.y -= 15;
+    const auto dirty = renderer.prepareFrame(pose, 0);
+    TEST_ASSERT_EQUAL_INT(initialPixels, countAccentPixels(renderer, 242, 5, 292, 50));
+    TEST_ASSERT_EQUAL_INT(initial.top - 15, dirty.top);
+    TEST_ASSERT_EQUAL_INT(initial.right + 12, dirty.right);
+  }
+
+  void test_excitement_targets_follow_state_and_audio_then_fade()
+  {
+    for (auto state : {MascotState::LISTENING, MascotState::SPEAKING, MascotState::HAPPY,
+        MascotState::SURPRISED, MascotState::TOUCHED})
+    {
+      MascotAnimation animation;
+      animation.setState(state);
+      TEST_ASSERT_EQUAL_FLOAT(0, animation.pose().excitement);
+      advance(animation, 12);
+      TEST_ASSERT_GREATER_THAN_FLOAT(0.25f, animation.pose().excitement);
+    }
+
+    for (auto state : {MascotState::IDLE, MascotState::THINKING,
+        MascotState::CONFUSED, MascotState::SLEEPY})
+    {
+      MascotAnimation animation;
+      animation.setState(state);
+      advance(animation, 120);
+      TEST_ASSERT_EQUAL_FLOAT(0, animation.pose().excitement);
+    }
+
+    MascotAnimation animation;
+    animation.setState(MascotState::SPEAKING);
+    advance(animation, 60);
+    const float quiet = animation.pose().excitement;
+    animation.setAudioAmplitude(1);
+    advance(animation, 60);
+    const float loud = animation.pose().excitement;
+    TEST_ASSERT_GREATER_THAN_FLOAT(quiet + 0.3f, loud);
+    animation.setState(MascotState::IDLE);
+    advance(animation, 2);
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.1f, animation.pose().excitement);
+    TEST_ASSERT_LESS_THAN_FLOAT(loud, animation.pose().excitement);
+    advance(animation, 60);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.005f, animation.pose().excitement);
+
+    for (auto state : {MascotState::SURPRISED, MascotState::TOUCHED})
+    {
+      MascotAnimation reaction;
+      reaction.setState(state);
+      advance(reaction, 14);
+      const float peak = reaction.pose().excitement;
+      advance(reaction, 60);
+      TEST_ASSERT_LESS_THAN_FLOAT(peak - 0.1f, reaction.pose().excitement);
+    }
+  }
+
+  void test_sleep_and_confusion_accessories_move_and_clear_on_exit()
+  {
+    CloudMascotRenderer renderer;
+    renderer.begin(320, 240);
+    for (auto state : {MascotState::SLEEPY, MascotState::CONFUSED})
+    {
+      MascotAnimation animation;
+      animation.setState(state);
+      int leastPixels = 0;
+      int mostPixels = 0;
+      for (int sample = 0; sample < 10; ++sample)
+      {
+        advance(animation, 15);
+        renderer.prepareFrame(animation.pose(), animation.animationTime());
+        const int pixels = countAccentPixels(renderer, 219, 24, 300, 73);
+        TEST_ASSERT_GREATER_THAN_INT(0, pixels);
+        if (sample == 0 || pixels < leastPixels)
+        {
+          leastPixels = pixels;
+        }
+        if (pixels > mostPixels)
+        {
+          mostPixels = pixels;
+        }
+      }
+      TEST_ASSERT_GREATER_THAN_INT(leastPixels + 3, mostPixels);
+      animation.setState(MascotState::IDLE);
+      advance(animation, 2);
+      renderer.prepareFrame(animation.pose(), animation.animationTime());
+      TEST_ASSERT_GREATER_THAN_INT(0, countAccentPixels(renderer, 219, 24, 300, 73));
+      advance(animation, 60);
+      renderer.prepareFrame(animation.pose(), animation.animationTime());
+      TEST_ASSERT_EQUAL_INT(0, countAccentPixels(renderer, 219, 24, 300, 73));
+    }
+  }
+
+  void test_sleep_symbols_are_three_distinct_sizes()
+  {
+    CloudMascotRenderer renderer;
+    renderer.begin(320, 240);
+    MascotPose pose;
+    pose.sleepSymbols = 1;
+    renderer.prepareFrame(pose, 0.4375);
+    const int small = countAccentPixels(renderer, 226, 52, 242, 72);
+    const int medium = countAccentPixels(renderer, 243, 31, 266, 52);
+    const int large = countAccentPixels(renderer, 267, 8, 288, 31);
+    TEST_ASSERT_GREATER_THAN_INT(0, small);
+    TEST_ASSERT_GREATER_THAN_INT(small, medium);
+    TEST_ASSERT_GREATER_THAN_INT(medium, large);
+  }
+
+  void test_thinking_dots_peak_in_sequence()
+  {
+    CloudMascotRenderer renderer;
+    renderer.begin(320, 240);
+    MascotAnimation animation;
+    animation.setState(MascotState::THINKING);
+    advance(animation, 60);
+    MascotPose pose;
+    pose.thoughtDots = animation.pose().thoughtDots;
+    for (int peak = 0; peak < 3; ++peak)
+    {
+      renderer.prepareFrame(pose, (0.25 + 0.17 * peak) / 1.31);
+      int pixels[3];
+      for (int dot = 0; dot < 3; ++dot)
+      {
+        pixels[dot] = countAccentPixels(renderer, 136 + 16 * dot, 10, 152 + 16 * dot, 31);
+        TEST_ASSERT_GREATER_THAN_INT(0, pixels[dot]);
+      }
+      TEST_ASSERT_GREATER_THAN_INT(pixels[(peak + 1) % 3], pixels[peak]);
+      TEST_ASSERT_GREATER_THAN_INT(pixels[(peak + 2) % 3], pixels[peak]);
+    }
+  }
+
+  void test_touch_burst_settles_back_into_persistent_accessories()
+  {
+    MascotAnimation thinking;
+    thinking.setState(MascotState::THINKING);
+    advance(thinking, 60);
+    thinking.onTouch();
+    advance(thinking, 12);
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.9f, thinking.pose().thoughtDots);
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.6f, thinking.pose().excitement);
+
+    MascotAnimation listening;
+    listening.setState(MascotState::LISTENING);
+    advance(listening, 60);
+    const float attention = listening.pose().excitement;
+    listening.onTouch();
+    advance(listening, 12);
+    TEST_ASSERT_GREATER_THAN_FLOAT(attention + 0.2f, listening.pose().excitement);
+    advance(listening, 62);
+    TEST_ASSERT_TRUE(listening.getState() == MascotState::TOUCHED);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, attention, listening.pose().excitement);
+  }
 }
 
 int main()
@@ -212,5 +400,11 @@ int main()
   RUN_TEST(test_idle_blinks_have_variable_three_to_six_second_intervals);
   RUN_TEST(test_neutral_cloud_has_two_eyes_and_the_requested_scale);
   RUN_TEST(test_dirty_region_includes_the_previous_pose_and_clips_to_the_panel);
+  RUN_TEST(test_excitement_fans_out_in_the_upper_right_and_follows_the_cloud);
+  RUN_TEST(test_excitement_targets_follow_state_and_audio_then_fade);
+  RUN_TEST(test_sleep_and_confusion_accessories_move_and_clear_on_exit);
+  RUN_TEST(test_sleep_symbols_are_three_distinct_sizes);
+  RUN_TEST(test_thinking_dots_peak_in_sequence);
+  RUN_TEST(test_touch_burst_settles_back_into_persistent_accessories);
   return UNITY_END();
 }

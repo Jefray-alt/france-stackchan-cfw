@@ -31,7 +31,8 @@ namespace
     &MascotPose::rightLobe, &MascotPose::eyeWidth, &MascotPose::eyeHeight,
     &MascotPose::eyeX, &MascotPose::eyeY, &MascotPose::eyeCurve,
     &MascotPose::shadowSize, &MascotPose::shadowOpacity, &MascotPose::thoughtDots,
-    &MascotPose::excitement, &MascotPose::emphasis
+    &MascotPose::excitement, &MascotPose::excitementMotion,
+    &MascotPose::sleepSymbols, &MascotPose::questionMark
   };
 }
 
@@ -193,6 +194,8 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
       pose.eyeWidth = 1.22f;
       pose.eyeHeight = 1.12f;
       pose.eyeY = -2;
+      pose.excitement = 0.58f;
+      pose.excitementMotion = 0.25f;
       break;
     case MascotState::THINKING:
       pose.x = 9 * wave(clock, 0.37);
@@ -213,6 +216,8 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
       pose.rightLobe -= 6 * pulse * wave(clock, 2);
       pose.eyeHeight = 1 + 1.3f * pulse;
       pose.eyeX = 2.5f * wave(clock, 0.31);
+      pose.excitement = 0.52f + 0.48f * envelope;
+      pose.excitementMotion = 0.20f + 0.60f * envelope;
       break;
     }
     case MascotState::HAPPY:
@@ -227,6 +232,7 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
       pose.eyeHeight = 0.22f;
       pose.eyeCurve = 1;
       pose.excitement = 1;
+      pose.excitementMotion = 1;
       break;
     }
     case MascotState::SLEEPY:
@@ -240,6 +246,7 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
       pose.eyeWidth = 1 + 0.36f * settle;
       pose.eyeHeight = 1 - 0.83f * settle;
       pose.eyeCurve = -0.66f * settle;
+      pose.sleepSymbols = 1;
       break;
     }
     case MascotState::CONFUSED:
@@ -253,6 +260,7 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
       pose.eyeWidth = 0.95f;
       pose.leftLobe += 2 * tilt;
       pose.rightLobe -= 2 * tilt;
+      pose.questionMark = 1;
       break;
     }
     case MascotState::SURPRISED:
@@ -264,7 +272,8 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
       pose.scaleY += 0.23f * jump;
       pose.eyeWidth = 1.36f + 0.67f * jump;
       pose.eyeHeight = 1.1f + 0.46f * jump;
-      pose.emphasis = 0.36f + 0.64f * jump;
+      pose.excitement = std::min(1.0f, 0.49f + 0.88f * jump);
+      pose.excitementMotion = 0.26f;
       break;
     }
     case MascotState::TOUCHED:
@@ -287,6 +296,11 @@ MascotPose MascotAnimation::target(MascotState state, double elapsed) const
     pose.eyeWidth += (1.52f - pose.eyeWidth) * smile;
     pose.eyeHeight += (0.25f - pose.eyeHeight) * smile;
     pose.eyeCurve += (0.92f - pose.eyeCurve) * smile;
+    const float burst = 1 - smooth((static_cast<float>(elapsed) - 0.09f) / 0.73f);
+    pose.excitement += (1 - pose.excitement) * burst;
+    pose.excitementMotion += (1.4f - pose.excitementMotion) * burst;
+    pose.sleepSymbols *= 1 - burst;
+    pose.questionMark *= 1 - burst;
   }
 
   pose.shadowSize = 1 + 0.007f * pose.y;

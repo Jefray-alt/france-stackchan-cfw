@@ -36,7 +36,9 @@ struct MascotPose
   float shadowOpacity = 1;
   float thoughtDots = 0;
   float excitement = 0;
-  float emphasis = 0;
+  float excitementMotion = 0;
+  float sleepSymbols = 0;
+  float questionMark = 0;
 };
 
 // Time and all state requests are driven from the same caller's update loop.

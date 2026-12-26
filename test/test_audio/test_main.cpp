@@ -400,6 +400,29 @@ void test_reply_underrun_rebuffers_and_finished_tail_resumes_in_order()
   audio.releasePlaybackProducer();
 }
 
+void test_reply_amplitude_follows_the_oldest_speaker_block_and_clears_at_drain()
+{
+  RobotAudio audio;
+  TEST_ASSERT_EQUAL_FLOAT(0, audio.queuedPlaybackAmplitude());
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_EQUAL_UINT(2048, writePcm(audio, std::vector<int16_t>(1024, -2048)));
+  TEST_ASSERT_EQUAL_UINT(2048, writePcm(audio, std::vector<int16_t>(1024, INT16_MIN)));
+  TEST_ASSERT_TRUE(audio.finishQueuedPlayback());
+  TEST_ASSERT_EQUAL_FLOAT(0, audio.queuedPlaybackAmplitude());
+
+  tick(audio, 0);
+  TEST_ASSERT_EQUAL_FLOAT(0.25f, audio.queuedPlaybackAmplitude());
+  M5.Speaker.release();
+  tick(audio, 43);
+  TEST_ASSERT_EQUAL_FLOAT(1, audio.queuedPlaybackAmplitude());
+  M5.Speaker.release();
+  tick(audio, 86);
+  assertStatus(audio, RobotAudio::Status::PLAYING);
+  TEST_ASSERT_EQUAL_FLOAT(0, audio.queuedPlaybackAmplitude());
+  audio.stop();
+  audio.releasePlaybackProducer();
+}
+
 void test_reply_long_producer_wrap_preserves_order_with_fixed_storage()
 {
   RobotAudio audio;
@@ -686,6 +709,7 @@ int main()
   RUN_TEST(test_reply_prebuffer_short_reply_and_volume_each_turn);
   RUN_TEST(test_reply_backpressure_waits_for_pointer_release_and_final_dma_tail);
   RUN_TEST(test_reply_underrun_rebuffers_and_finished_tail_resumes_in_order);
+  RUN_TEST(test_reply_amplitude_follows_the_oldest_speaker_block_and_clears_at_drain);
   RUN_TEST(test_reply_long_producer_wrap_preserves_order_with_fixed_storage);
   RUN_TEST(test_reply_watchdog_cancel_join_and_late_producer_acknowledgment);
   RUN_TEST(test_reply_reservation_survives_capture_and_both_workers_block_reuse);

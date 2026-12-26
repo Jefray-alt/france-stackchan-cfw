@@ -25,9 +25,11 @@ cancellation, without duplicating those algorithms.
 The mascot suite covers reaction expiry at different speeds, state restoration,
 interruptions, repeated requests, listening cues during touch, randomized blink
 intervals, amplitude clamping and interpolation at different frame rates. Raster
-checks exercise the neutral silhouette, eyes and clipping of dirty bounds. The
-native suite does not drive the panel or measure FPS. See the device procedure in
-docs/cloud-mascot.md.
+checks exercise the neutral silhouette, eyes, clipping of dirty bounds, fan
+placement and motion, and transitions for the sleep and confusion cues. Native
+audio tests check how the normalized reply amplitude advances and clears as
+speaker blocks are released. The native suite does not drive the panel or
+measure FPS. See the device procedure in docs/cloud-mascot.md.
 
 Controller cases use explicit uint32_t timestamps and individual press events.
 Preparation cases call update directly and assert idle/no microphone before

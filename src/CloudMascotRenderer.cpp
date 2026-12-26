@@ -14,7 +14,9 @@ namespace
   constexpr uint16_t kEyes = rgb565(0x19191e);
   constexpr uint16_t kShadow = rgb565(0x26242f);
   constexpr uint16_t kAccent = rgb565(0xe8c5ed);
+  constexpr uint16_t kCream = rgb565(0xfff1e7);
   constexpr float kTau = 6.28318530718f;
+  constexpr float kVisibleOpacity = 1.0f / 256;
 
   struct Point
   {
@@ -54,6 +56,12 @@ namespace
     return static_cast<float>(std::sin(kTau * phase));
   }
 
+  float ease(float value)
+  {
+    const float t = std::max(0.0f, std::min(value, 1.0f));
+    return t * t * (3 - 2 * t);
+  }
+
   uint16_t mix565(uint16_t from, uint16_t to, int alpha)
   {
     const int red = (((from >> 11) * (256 - alpha) + (to >> 11) * alpha + 128) >> 8);
@@ -89,6 +97,13 @@ namespace
   }
 }
 
+CloudMascotRenderer::Point CloudMascotRenderer::Transform::operator()(float x, float y) const
+{
+  x *= scaleX;
+  y *= scaleY;
+  return {origin.x + x * cosine - y * sine, origin.y + x * sine + y * cosine};
+}
+
 void CloudMascotRenderer::begin(int displayWidth, int displayHeight)
 {
   width = displayWidth;
@@ -120,16 +135,10 @@ void CloudMascotRenderer::begin(int displayWidth, int displayHeight)
 
 CloudMascotRenderer::Bounds CloudMascotRenderer::prepareFrame(const MascotPose& pose, double time)
 {
-  const float originX = width * 0.5f + pose.x * viewportScale;
-  const float originY = height * 0.5f + (pose.y - 7) * viewportScale;
-  const float cosine = std::cos(pose.rotation);
-  const float sine = std::sin(pose.rotation);
-  const auto transform = [&](float x, float y) -> Point
-  {
-    x *= pose.scaleX * viewportScale;
-    y *= pose.scaleY * viewportScale;
-    return {originX + x * cosine - y * sine, originY + x * sine + y * cosine};
-  };
+  const Transform transform{{width * 0.5f + pose.x * viewportScale,
+      height * 0.5f + (pose.y - 7) * viewportScale},
+      pose.scaleX * viewportScale, pose.scaleY * viewportScale,
+      std::cos(pose.rotation), std::sin(pose.rotation)};
   const auto deformY = [&](const auto& point)
   {
     return point.y + point.left * pose.leftLobe + point.center * pose.centerLobe
@@ -212,7 +221,7 @@ CloudMascotRenderer::Bounds CloudMascotRenderer::prepareFrame(const MascotPose& 
   cover({shadow.x - shadowWidth, shadow.y - shadowHeight}, 1);
   cover({shadow.x + shadowWidth, shadow.y + shadowHeight}, 1);
 
-  buildMarks(pose, time);
+  buildMarks(pose, transform, time);
   for (size_t i = 0; i < markCount; ++i)
   {
     cover(marks[i].a, marks[i].radius + 1);
@@ -235,41 +244,119 @@ CloudMascotRenderer::Bounds CloudMascotRenderer::prepareFrame(const MascotPose& 
   return dirty;
 }
 
-void CloudMascotRenderer::buildMarks(const MascotPose& pose, double time)
+void CloudMascotRenderer::addMark(Point a, Point b, float radius, uint16_t color, float opacity)
+{
+  const uint16_t shaded = mix565(backgroundColor(), color, opacity * 256);
+  if (shaded != backgroundColor())
+  {
+    marks[markCount++] = {a, b, radius, shaded};
+  }
+}
+
+void CloudMascotRenderer::fitMarks(size_t first)
+{
+  if (first == markCount)
+  {
+    return;
+  }
+
+  float left = width, top = height, right = 0, bottom = 0;
+  for (size_t i = first; i < markCount; ++i)
+  {
+    const Mark& mark = marks[i];
+    left = std::min(left, std::min(mark.a.x, mark.b.x) - mark.radius);
+    top = std::min(top, std::min(mark.a.y, mark.b.y) - mark.radius);
+    right = std::max(right, std::max(mark.a.x, mark.b.x) + mark.radius);
+    bottom = std::max(bottom, std::max(mark.a.y, mark.b.y) + mark.radius);
+  }
+  const float dx = std::max(0.0f, 1 - left) - std::max(0.0f, right - (width - 1));
+  const float dy = std::max(0.0f, 1 - top) - std::max(0.0f, bottom - (height - 1));
+  for (size_t i = first; i < markCount; ++i)
+  {
+    marks[i].a.x += dx;
+    marks[i].a.y += dy;
+    marks[i].b.x += dx;
+    marks[i].b.y += dy;
+  }
+}
+
+void CloudMascotRenderer::buildMarks(const MascotPose& pose, const Transform& transform, double time)
 {
   markCount = 0;
-  const float x = width * 0.5f + 0.78f * pose.x * viewportScale;
-  const float y = height * 0.5f + 0.36f * pose.y * viewportScale;
-  const auto mark = [&](float x0, float y0, float x1, float y1, float radius, float opacity)
-  {
-    marks[markCount++] = {{x + x0 * viewportScale, y + y0 * viewportScale},
-        {x + x1 * viewportScale, y + y1 * viewportScale}, radius * viewportScale, opacity};
-  };
+  const float scale = (transform.scaleX + transform.scaleY) * 0.5f;
 
-  if (pose.thoughtDots > 0.02f)
+  if (pose.thoughtDots >= kVisibleOpacity)
   {
     for (int dot = 0; dot < 3; ++dot)
     {
       const float crest = std::max(0.0f, wave(1.31 * time - 0.17 * dot));
-      const float dx = 16 * (dot - 1);
-      const float dy = -97 - 6 * crest;
-      mark(dx, dy, dx, dy, 2.5f + crest, pose.thoughtDots * (0.52f + 0.48f * crest));
+      const Point center = transform(16 * (dot - 1), -90 - 6 * crest);
+      addMark(center, center, (2.5f + crest) * scale, kAccent,
+          pose.thoughtDots * (0.52f + 0.48f * crest));
+    }
+    fitMarks(0);
+  }
+
+  if (pose.excitement >= kVisibleOpacity)
+  {
+    const size_t first = markCount;
+    constexpr Point rays[] = {{0.17f, -0.985f}, {0.54f, -0.84f}, {0.84f, -0.54f}};
+    const float anchorY = -51 + 0.6f * pose.rightLobe;
+    for (size_t i = 0; i < sizeof(rays) / sizeof(rays[0]); ++i)
+    {
+      const float stagger = 0.13f * i;
+      const float strength = ease((pose.excitement - stagger) / (1 - stagger));
+      const float pulse = pose.excitementMotion * wave(1.65 * time - stagger);
+      const float start = 12 + 7 * strength + 1.6f * pulse;
+      const float end = start + 5 + 5 * strength + 1.7f * pulse;
+      const Point ray = rays[i];
+      addMark(transform(76 + start * ray.x, anchorY + start * ray.y),
+          transform(76 + end * ray.x, anchorY + end * ray.y),
+          1.55f * scale, kCream, strength);
+    }
+    fitMarks(first);
+  }
+
+  // Scale line glyphs about their own centers and keep them upright as the cloud tilts.
+  const auto glyph = [&](const auto& points, Point center, float size, float opacity)
+  {
+    const auto place = [&](Point point) -> Point
+    {
+      return {center.x + size * point.x, center.y + size * point.y};
+    };
+    for (size_t i = 1; i < sizeof(points) / sizeof(points[0]); ++i)
+    {
+      addMark(place(points[i - 1]), place(points[i]), size * 0.08f, kCream, opacity);
+    }
+  };
+
+  if (pose.sleepSymbols >= kVisibleOpacity)
+  {
+    constexpr Point z[] = {{-0.35f, -0.4f}, {0.35f, -0.4f},
+        {-0.35f, 0.4f}, {0.35f, 0.4f}};
+    constexpr float sizes[] = {9, 13, 19};
+    for (int i = 0; i < 3; ++i)
+    {
+      const float phase = std::fmod(time / 2.5 + i / 3.0, 1.0);
+      const float fade = ease(phase / 0.24f) * (1 - ease((phase - 0.60f) / 0.40f));
+      const Point center = transform(73 + 18 * i + 8 * phase, -48 - 17 * i - 12 * phase);
+      const size_t first = markCount;
+      glyph(z, center, sizes[i] * scale * (0.82f + 0.29f * phase), pose.sleepSymbols * fade);
+      fitMarks(first);
     }
   }
-  if (pose.excitement > 0.02f)
+
+  if (pose.questionMark >= kVisibleOpacity)
   {
-    const float lift = 3 * wave(1.6 * time);
-    const float opacity = pose.excitement * 0.82f;
-    mark(-91, -42 + lift, -98, -48 + lift, 1.5f, opacity);
-    mark(-83, -47 + lift, -86, -55 + lift, 1.5f, opacity);
-    mark(91, -47 - lift, 97, -54 - lift, 1.5f, opacity);
-  }
-  if (pose.emphasis > 0.02f)
-  {
-    const float length = 5 + 6 * pose.emphasis + 2 * wave(2.8 * time);
-    mark(-64, -76, -64 - length * 0.7f, -76 - length, 1.5f, pose.emphasis);
-    mark(49, -78, 49 + length * 0.55f, -78 - length, 1.5f, pose.emphasis);
-    mark(62, -69, 62 + length, -69 - length * 0.55f, 1.5f, pose.emphasis);
+    const size_t first = markCount;
+    constexpr Point hook[] = {{-0.29f, -0.27f}, {-0.17f, -0.43f}, {0.12f, -0.48f},
+        {0.30f, -0.32f}, {0.26f, -0.13f}, {0.02f, 0.04f}, {0, 0.17f}};
+    const Point center = transform(98 + 2 * wave(0.46 * time + 0.25), -65 - 4 * wave(0.46 * time));
+    const float size = 22 * scale;
+    glyph(hook, center, size, pose.questionMark);
+    const Point dot{center.x, center.y + 0.42f * size};
+    addMark(dot, dot, size * 0.08f, kCream, pose.questionMark);
+    fitMarks(first);
   }
 }
 
@@ -322,11 +409,10 @@ void CloudMascotRenderer::drawRow(uint16_t* pixels, int x, int y, int count) con
     {
       continue;
     }
-    const uint16_t color = mix565(backgroundColor(), kAccent, mark.opacity * 256);
     // Each short stroke is swept by overlapping discs. Compute its union first
     // so the stroke is painted once even where adjacent discs overlap.
-    float left = mark.a.x + 20 * viewportScale;
-    float right = mark.a.x - 20 * viewportScale;
+    float left = width;
+    float right = 0;
     constexpr int samples = 12;
     for (int step = 0; step <= samples; ++step)
     {
@@ -340,7 +426,7 @@ void CloudMascotRenderer::drawRow(uint16_t* pixels, int x, int y, int count) con
         right = std::max(right, cx + reach);
       }
     }
-    paintSpan(pixels, x, count, left, right, color);
+    paintSpan(pixels, x, count, left, right, mark.color);
   }
 
   if (scan >= shell.top && scan < shell.bottom)

@@ -51,6 +51,7 @@ namespace
   bool failAttachment = false;
   bool attached = false;
   RobotState displayed = RobotState::IDLE;
+  float displayedAmplitude = 0;
   unsigned touchReactions = 0;
   std::vector<RobotState> displayedStates;
   std::vector<std::string> events;
@@ -144,6 +145,10 @@ bool FaceRenderer::update()
 {
   return true;
 }
+void FaceRenderer::setAudioAmplitude(float value)
+{
+  displayedAmplitude = value;
+}
 void FaceRenderer::onTouch()
 {
   ++touchReactions;
@@ -172,6 +177,7 @@ void setUp()
   workerResult = RobotTranscription::Result{};
   Serial.output.clear();
   displayed = RobotState::IDLE;
+  displayedAmplitude = 0;
   touchReactions = 0;
   displayedStates.clear();
   events.clear();
@@ -262,6 +268,7 @@ void queueReply(RobotController& controller)
   M5.Touch.pressed = true;
   controller.update();
   TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::SPEAKING), static_cast<int>(displayed));
+  TEST_ASSERT_EQUAL_FLOAT(1, displayedAmplitude);
   TEST_ASSERT_TRUE(M5.Speaker.running);
 }
 
@@ -290,6 +297,7 @@ void drainSpeaker(RobotController& controller)
   }
   TEST_ASSERT_FALSE(M5.Speaker.running);
   TEST_ASSERT_FALSE(M5.Mic.running);
+  TEST_ASSERT_EQUAL_FLOAT(0, displayedAmplitude);
 }
 
 void completeAudioReply(RobotController& controller, const char* text, bool cleanupFirst)

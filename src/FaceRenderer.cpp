@@ -10,6 +10,7 @@ void FaceRenderer::begin()
   M5.Display.fillScreen(CloudMascotRenderer::backgroundColor());
   renderer.begin(M5.Display.width(), M5.Display.height());
   animation.begin(esp_random());
+  audioAmplitude = 0;
   render();
   frameAt = updatedAt = micros();
 }
@@ -40,8 +41,13 @@ void FaceRenderer::playReaction(MascotState state, uint32_t durationMs)
 
 void FaceRenderer::setAudioAmplitude(float amplitude)
 {
+  if (amplitude == audioAmplitude)
+  {
+    return;
+  }
   advance(micros());
   animation.setAudioAmplitude(amplitude);
+  audioAmplitude = amplitude;
 }
 
 void FaceRenderer::setSpeed(float speed)

@@ -30,6 +30,7 @@ private:
   alignas(4) uint16_t strip[kStripWidth * kStripRows];
   uint32_t frameAt = 0;
   uint32_t updatedAt = 0;
+  float audioAmplitude = 0;
 
   void advance(uint32_t now);
   bool render();

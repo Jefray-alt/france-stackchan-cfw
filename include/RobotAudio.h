@@ -95,6 +95,8 @@ public:
   // access. stop()/fail() join the speaker but cannot grant reuse before this.
   // The RobotAudio instance must outlive its worker, including on destruction.
   void releasePlaybackProducer();
+  // Main-task estimate from the oldest queued reply PCM block, in [0, 1].
+  float queuedPlaybackAmplitude() const;
 
   RobotAudio() = default;
   ~RobotAudio();
@@ -137,6 +139,7 @@ private:
   {
     std::atomic<const int16_t*> data{nullptr};
     size_t bytes = 0;
+    float amplitude = 0; // Main task only.
     std::atomic<bool> inUse{false};
     std::atomic<bool> released{false};
   };

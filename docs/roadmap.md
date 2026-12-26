@@ -1,6 +1,7 @@
 # Roadmap
 
-Updated on 2026-12-26 to record the cloud mascot firmware, playground, and speaker volume.
+Updated on 2026-12-26 to record the cloud mascot, expression accessories,
+playground, and speaker volume.
 This roadmap has no delivery estimates. Future work remains
 subject to the user's priorities.
 
@@ -58,6 +59,18 @@ lifecycle. A separate offline build exercises all nine states with touch and
 Serial controls. Both builds and the native suite pass. CoreS3 panel behavior,
 touch and voice coexistence, frame timing and available memory remain device
 checks. [Implementation and validation record](plan/cloud-mascot.md)
+
+## Implemented: animated cloud expression accessories
+
+The upper-right fan follows the cloud in listening, speaking, happy,
+surprised, and touched. Speaking uses queued reply PCM levels. Sleepy shows
+three staggered floating symbols, confused shows a drifting question mark,
+and thinking keeps its three sequential dots. The standalone playground can
+exercise every cue. Native tests cover pose transitions, raster placement and
+queued audio amplitude. Both firmware environments build. CoreS3 checks still
+cover visual timing and readability, panel edges and flicker, frame timing,
+and alignment between the speaking marks and audible playback.
+[Playground controls and device verification](cloud-mascot.md#device-verification)
 
 ## Remaining verification detail
 

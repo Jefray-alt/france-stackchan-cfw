@@ -11,6 +11,7 @@ namespace
   constexpr uint8_t kSpeakerVolume = 204; // 80% on M5Unified's 0–255 scale.
   constexpr uint8_t kSpeakerChannelVolume = 255;
   constexpr uint8_t kPlaybackChannel = 0;
+  constexpr float kFullAnimationAmplitude = 8192.0f;
 }
 
 RobotAudio::~RobotAudio()
@@ -599,6 +600,15 @@ void RobotAudio::releasePlaybackProducer()
   playbackProducerBorrowed = false;
 }
 
+float RobotAudio::queuedPlaybackAmplitude() const
+{
+  if (currentStatus != Status::PLAYING || !playbackPrepared || nextReleasedSlot == nextPlaybackSlot)
+  {
+    return 0;
+  }
+  return playbackSlots[nextReleasedSlot % 2].amplitude;
+}
+
 void RobotAudio::playbackBufferReleased(void* context, const void* data, uint8_t channel)
 {
   if (channel != kPlaybackChannel)
@@ -718,7 +728,17 @@ void RobotAudio::processQueuedPlayback(uint32_t now)
       break;
     }
     auto& slot = playbackSlots[nextPlaybackSlot % 2];
-    slot.data.store(playbackRing + offset / sizeof(int16_t), std::memory_order_relaxed);
+    const size_t count = bytes / sizeof(int16_t);
+    const int16_t* block = playbackRing + offset / sizeof(int16_t);
+    // The producer cannot reuse these samples until the speaker releases the slot.
+    uint32_t energy = 0;
+    for (size_t sample = 0; sample < count; ++sample)
+    {
+      const int32_t value = block[sample];
+      energy += value < 0 ? -value : value;
+    }
+    slot.amplitude = std::min(1.0f, energy / (count * kFullAnimationAmplitude));
+    slot.data.store(block, std::memory_order_relaxed);
     slot.bytes = bytes;
     slot.released.store(false, std::memory_order_relaxed);
     slot.inUse.store(true, std::memory_order_release);
@@ -729,8 +749,7 @@ void RobotAudio::processQueuedPlayback(uint32_t now)
     ++nextPlaybackSlot;
     playbackQueuedBytes += bytes;
     available -= bytes;
-    if (!M5.Speaker.playRaw(slot.data.load(std::memory_order_relaxed), bytes / sizeof(int16_t), kPlaybackSampleRate,
-            false, 1, kPlaybackChannel, false))
+    if (!M5.Speaker.playRaw(block, count, kPlaybackSampleRate, false, 1, kPlaybackChannel, false))
     {
       fail(Error::PLAY_REQUEST);
       return;

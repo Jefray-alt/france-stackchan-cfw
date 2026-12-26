@@ -37,7 +37,8 @@ void RobotController::update()
   {
     face.onTouch();
   }
-  const bool wasThinking = stateMachine.getState() == RobotState::THINKING;
+  const RobotState previousState = stateMachine.getState();
+  const bool wasThinking = previousState == RobotState::THINKING;
   if (stateMachine.thinkingTimedOut(now))
   {
     // Expiry gates the first speaker request, before audio can start it. Use
@@ -128,6 +129,14 @@ void RobotController::update()
     }
   }
 
+  if (stateMachine.getState() == RobotState::SPEAKING)
+  {
+    face.setAudioAmplitude(audio.queuedPlaybackAmplitude());
+  }
+  else if (previousState == RobotState::SPEAKING)
+  {
+    face.setAudioAmplitude(0);
+  }
   face.update();
 }
 

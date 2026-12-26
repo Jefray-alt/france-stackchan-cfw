@@ -26,6 +26,17 @@ public:
 private:
   struct Point { float x; float y; };
 
+  struct Transform
+  {
+    Point origin;
+    float scaleX;
+    float scaleY;
+    float cosine;
+    float sine;
+
+    Point operator()(float x, float y) const;
+  };
+
   template <size_t N>
   struct Path
   {
@@ -39,7 +50,7 @@ private:
     Point a;
     Point b;
     float radius;
-    float opacity;
+    uint16_t color;
   };
 
   static constexpr size_t kCurveCount = 11;
@@ -48,7 +59,8 @@ private:
   Path<kCurveCount * kStepsPerCurve> shell;
   Path<kCurveCount * kStepsPerCurve> filling;
   Path<2 * (kEyeSteps + 1)> eyes[2];
-  std::array<Mark, 9> marks;
+  // Three thought dots, three rays, three 3-stroke Zs, and a 7-stroke question mark.
+  std::array<Mark, 22> marks;
   size_t markCount = 0;
   std::array<uint16_t, 256> gradient;
   Point shadow;
@@ -60,7 +72,9 @@ private:
   int height = 0;
   Bounds previous;
 
-  void buildMarks(const MascotPose& pose, double time);
+  void buildMarks(const MascotPose& pose, const Transform& transform, double time);
+  void addMark(Point a, Point b, float radius, uint16_t color, float opacity);
+  void fitMarks(size_t first);
 
   template <size_t N>
   static void drawPath(const Path<N>& path, uint16_t* pixels, int x, int y,
