@@ -159,7 +159,7 @@ void RobotController::update()
   {
     applyDecision(changed, error);
   }
-  if (stateMachine.getState() == RobotState::IDLE)
+  if (stateMachine.getState() == RobotState::IDLE || stateMachine.getState() == RobotState::SLEEPING)
   {
     hasTranscriptionResult = false;
   }
@@ -214,9 +214,10 @@ void RobotController::update()
       }
       else
       {
-        // The listening cue and progress watchdog follow successful microphone
-        // startup and the worker's ring attachment, using the post-start clock.
-        applyDecision(stateMachine.captureAttached(millis()));
+        // Progress starts at attachment. Frames captured during wake-word
+        // monitoring or readiness cannot shorten this first watchdog window.
+        const uint32_t completedFrames = audio.completedFrameCount();
+        applyDecision(stateMachine.captureAttached(millis(), completedFrames));
       }
     }
   }

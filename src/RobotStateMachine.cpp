@@ -37,7 +37,7 @@ bool RobotStateMachine::fail(Failure failure, uint32_t now)
   return setState(RobotState::IDLE, now);
 }
 
-bool RobotStateMachine::captureAttached(uint32_t now)
+bool RobotStateMachine::captureAttached(uint32_t now, uint32_t completedFrames)
 {
   if (!preparing || !startingCapture)
   {
@@ -47,7 +47,7 @@ bool RobotStateMachine::captureAttached(uint32_t now)
   preparingFromWake = false;
   startingCapture = false;
   lastCaptureProgressAt = now;
-  lastCompletedFrames = 0;
+  lastCompletedFrames = completedFrames;
   return setState(RobotState::LISTENING, now);
 }
 

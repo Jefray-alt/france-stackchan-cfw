@@ -12,6 +12,7 @@ namespace
   constexpr uint8_t kSpeakerChannelVolume = 255;
   constexpr uint8_t kPlaybackChannel = 0;
   constexpr float kFullAnimationAmplitude = 8192.0f;
+  constexpr uint32_t kWakeMicStallMs = 1000;
 }
 
 RobotAudio::~RobotAudio()
@@ -48,6 +49,11 @@ bool RobotAudio::pollWakeWord(bool (*detect)(void*, const int16_t*, size_t), voi
   if (currentStatus != Status::MONITORING || !streamCaptureHealthy())
   {
     return false;
+  }
+  const uint32_t completedAt = lastCompletedFrameAt();
+  if (static_cast<uint32_t>(millis() - completedAt) >= kWakeMicStallMs)
+  {
+    return fail(Error::MICROPHONE_STALLED);
   }
 
   // Bound inference work per update so the renderer and touch stay responsive.
@@ -163,6 +169,7 @@ bool RobotAudio::startCapture(bool stream, size_t streamFrames)
   nextQueuedSample = 2 * kFrameSamples;
   captureStarting.store(true, std::memory_order_release);
   captureStopping.store(false, std::memory_order_release);
+  completedFrameAt.store(millis(), std::memory_order_relaxed);
   M5.Mic.setBufferReleaseCallback(this, bufferReleased);
   // Maintain two requests: the next one is already queued when a frame ends.
   // If startup is preempted for a whole frame, fail rather than accept a gap.

@@ -71,7 +71,7 @@ public:
   bool update(bool wasPressed, uint32_t now, const Inputs& inputs);
   // Main acknowledges successful microphone startup and stream attachment.
   // Touch stays IDLE until attachment; wake capture is already LISTENING.
-  bool captureAttached(uint32_t now);
+  bool captureAttached(uint32_t now, uint32_t completedFrames = 0);
   const Actions& actions() const { return requestedActions; }
   Failure failure() const { return currentFailure; }
   bool didFail() const { return currentFailure != Failure::NONE; }

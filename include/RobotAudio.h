@@ -34,7 +34,8 @@ public:
     SPEAKER_START,
     PLAY_REQUEST,
     SPEAKER_STOPPED,
-    SPEAKER_STALLED
+    SPEAKER_STALLED,
+    MICROPHONE_STALLED
   };
 
   static constexpr uint32_t kSampleRate = 16000;

@@ -660,9 +660,11 @@ void test_wake_word_from_sleep_delivers_buffered_command_and_rearms_after_playba
     M5.Mic.onBegin = [&starts] { ++starts; };
     beginWithWakeWord(controller);
     fakeMillis() += 30000;
+    M5.Mic.release(0);
     controller.update();
     TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::SLEEPING), static_cast<int>(displayed));
     detectWakeWord(controller);
+    const unsigned detections = WakeNetFixture::state().detections;
     TEST_ASSERT_EQUAL_UINT(1, sessionId);
     TEST_ASSERT_FALSE(attached);
     for (int16_t frame = 2000; frame < 2108; ++frame)
@@ -685,7 +687,7 @@ void test_wake_word_from_sleep_delivers_buffered_command_and_rearms_after_playba
     TEST_ASSERT_EQUAL_UINT(1, starts);
     finishCapture(controller);
     completeAudioReply(controller, "wake reply", cleanupFirst);
-    TEST_ASSERT_EQUAL_UINT(1, WakeNetFixture::state().detections);
+    TEST_ASSERT_EQUAL_UINT(detections, WakeNetFixture::state().detections);
 
     gatewayReady = false;
     controller.update();
@@ -764,6 +766,84 @@ void test_touch_remains_available_with_wake_word_enabled_or_unavailable()
   }
 }
 
+void test_wake_word_rearms_when_cancelled_session_cleans_up_after_sleep()
+{
+  for (bool acknowledgeAtSleep : {false, true})
+  {
+    setUp();
+    RobotController controller;
+    beginWithWakeWord(controller);
+    detectWakeWord(controller);
+    fakeMillis() += 10000;
+    controller.update();
+    TEST_ASSERT_TRUE(cancelRequested);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+    fakeMillis() += 30000;
+    if (acknowledgeAtSleep)
+    {
+      acknowledgeReply(false, "", RobotTranscription::Error::CANCELLED);
+    }
+    controller.update();
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::SLEEPING), static_cast<int>(displayed));
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    if (!acknowledgeAtSleep)
+    {
+      acknowledgeReply(false, "", RobotTranscription::Error::CANCELLED);
+      controller.update();
+      TEST_ASSERT_FALSE(M5.Mic.running);
+    }
+    controller.update();
+    TEST_ASSERT_TRUE(M5.Mic.running);
+    detectWakeWord(controller);
+    TEST_ASSERT_EQUAL_UINT(2, sessionId);
+  }
+}
+
+void test_running_wake_microphone_without_frames_retries_across_rollover()
+{
+  fakeMillis() = UINT32_MAX - 500;
+  RobotController controller;
+  unsigned starts = 0;
+  M5.Mic.onBegin = [&starts] { ++starts; };
+  beginWithWakeWord(controller);
+  fakeMillis() += 999;
+  controller.update();
+  TEST_ASSERT_TRUE(M5.Mic.running);
+  ++fakeMillis();
+  controller.update();
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, Serial.output.find("Wake word microphone unavailable"));
+  fakeMillis() += 999;
+  controller.update();
+  TEST_ASSERT_EQUAL_UINT(1, starts);
+  ++fakeMillis();
+  controller.update();
+  TEST_ASSERT_TRUE(M5.Mic.running);
+  TEST_ASSERT_EQUAL_UINT(2, starts);
+  detectWakeWord(controller);
+  TEST_ASSERT_EQUAL_UINT(1, sessionId);
+}
+
+void test_wake_capture_progress_watchdog_starts_at_attachment()
+{
+  RobotController controller;
+  beginWithWakeWord(controller);
+  detectWakeWord(controller);
+  fakeMillis() += 2170;
+  gatewayReady = true;
+  controller.update();
+  TEST_ASSERT_TRUE(attached);
+  fakeMillis() += 999;
+  controller.update();
+  TEST_ASSERT_TRUE(M5.Mic.running);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::LISTENING), static_cast<int>(displayed));
+  ++fakeMillis();
+  controller.update();
+  TEST_ASSERT_TRUE(cancelRequested);
+  TEST_ASSERT_FALSE(M5.Mic.running);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
+}
+
 int main()
 {
   UNITY_BEGIN();
@@ -782,5 +862,8 @@ int main()
   RUN_TEST(test_wake_word_from_sleep_delivers_buffered_command_and_rearms_after_playback);
   RUN_TEST(test_wake_preparation_failure_cancels_and_ignores_late_ready);
   RUN_TEST(test_touch_remains_available_with_wake_word_enabled_or_unavailable);
+  RUN_TEST(test_wake_word_rearms_when_cancelled_session_cleans_up_after_sleep);
+  RUN_TEST(test_running_wake_microphone_without_frames_retries_across_rollover);
+  RUN_TEST(test_wake_capture_progress_watchdog_starts_at_attachment);
   return UNITY_END();
 }
