@@ -19,7 +19,8 @@ public:
     NO_SPEECH,
     PLAYING,
     COMPLETE,
-    FAILED
+    FAILED,
+    MONITORING
   };
 
   enum class Error
@@ -64,6 +65,13 @@ public:
 
   // Streaming owns only a reusable 40 KiB ring; record/replay remains bounded.
   bool startStreaming();
+  bool startWakeMonitoring();
+  // Main task only. The detector sees complete frames before they are released.
+  bool pollWakeWord(bool (*detect)(void*, const int16_t*, size_t), void* context);
+  // Stage on the same update as a match. Promote after audio.ready and attach
+  // through the existing session. The mic and its slot counters keep running.
+  bool stageWakeCapture();
+  bool promoteWakeCapture();
   uint32_t completedFrameCount() const;
   uint32_t lastCompletedFrameAt() const { return completedFrameAt.load(std::memory_order_relaxed); }
   size_t streamHighWaterFrames() const { return highWaterFrames.load(); }
@@ -132,6 +140,8 @@ private:
   StreamStatus streamStatus() const { return streamPhase.load(std::memory_order_acquire); }
   bool streamDrained() const;
   bool startCapture(bool stream);
+  bool hasEmptyReplyReservation() const;
+  bool streamCaptureHealthy();
   void processStreaming();
 
   enum class PlaybackPhase { CANCELLED, ACCEPTING, FINISHED };
@@ -167,6 +177,8 @@ private:
 
   int16_t* ring = nullptr;
   bool streaming = false;
+  bool wakeWordMatched = false; // Main task only; valid until the next poll.
+  bool wakeCaptureStaged = false; // Main task only; hold frames before audio.ready.
   bool streamBorrowed = false; // Main-task admission/cleanup only.
   std::atomic<StreamStatus> streamPhase{StreamStatus::CANCELLED};
   std::atomic<uint32_t> completedFrameAt{0};

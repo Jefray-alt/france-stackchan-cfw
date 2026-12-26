@@ -32,19 +32,84 @@ bool RobotAudio::startStreaming()
   return startCapture(true);
 }
 
+bool RobotAudio::startWakeMonitoring()
+{
+  if (playbackProducerBorrowed || !startCapture(true))
+  {
+    return false;
+  }
+  currentStatus = Status::MONITORING;
+  return true;
+}
+
+bool RobotAudio::pollWakeWord(bool (*detect)(void*, const int16_t*, size_t), void* context)
+{
+  wakeWordMatched = false;
+  if (currentStatus != Status::MONITORING || !streamCaptureHealthy())
+  {
+    return false;
+  }
+
+  // Bound inference work per update so the renderer and touch stay responsive.
+  constexpr unsigned kFramesPerPoll = 2;
+  const uint32_t available = completedFrames.load(std::memory_order_acquire);
+  for (unsigned i = 0; i < kFramesPerPoll && processedFrames != available; ++i)
+  {
+    const auto* frame = ring + (processedFrames % kStreamFrames) * kFrameSamples;
+    wakeWordMatched = detect(context, frame, kFrameSamples);
+    ++processedFrames;
+    classifiedFrames.store(processedFrames, std::memory_order_release);
+    releasedFrames.store(processedFrames, std::memory_order_release);
+    if (wakeWordMatched)
+    {
+      break;
+    }
+  }
+  return wakeWordMatched;
+}
+
+bool RobotAudio::stageWakeCapture()
+{
+  if (currentStatus != Status::MONITORING || !wakeWordMatched || !streamCaptureHealthy())
+  {
+    return false;
+  }
+  wakeWordMatched = false;
+  wakeCaptureStaged = true;
+  currentStatus = Status::RECORDING;
+  return true;
+}
+
+bool RobotAudio::promoteWakeCapture()
+{
+  if (currentStatus != Status::RECORDING || !wakeCaptureStaged
+      || !hasEmptyReplyReservation() || !streamCaptureHealthy())
+  {
+    return false;
+  }
+  wakeCaptureStaged = false;
+  return true;
+}
+
+bool RobotAudio::hasEmptyReplyReservation() const
+{
+  return playbackPrepared && playbackProducerBorrowed
+      && playbackPhase.load(std::memory_order_acquire) == PlaybackPhase::ACCEPTING
+      && playbackWrittenBytes.load(std::memory_order_acquire) == 0
+      && !queuedSpeakerStarted;
+}
+
 bool RobotAudio::startCapture(bool stream)
 {
   // A request may reserve reply storage before its ready handshake/capture.
   // Only its initial, still-empty streaming capture may enter that reservation.
-  const bool preparedCapture = stream && playbackPrepared && playbackProducerBorrowed
-      && playbackPhase.load(std::memory_order_acquire) == PlaybackPhase::ACCEPTING
-      && playbackWrittenBytes.load(std::memory_order_acquire) == 0
-      && !queuedSpeakerStarted;
+  const bool preparedCapture = stream && hasEmptyReplyReservation();
   const bool replyBusy = playbackPrepared && currentStatus != Status::COMPLETE
       && currentStatus != Status::FAILED
       && playbackPhase.load(std::memory_order_acquire) != PlaybackPhase::CANCELLED;
   if (clipBorrowed || streamBorrowed || ((playbackProducerBorrowed || replyBusy) && !preparedCapture)
-      || currentStatus == Status::RECORDING || currentStatus == Status::PLAYING)
+      || currentStatus == Status::RECORDING || currentStatus == Status::PLAYING
+      || currentStatus == Status::MONITORING)
   {
     return false;
   }
@@ -285,7 +350,11 @@ void RobotAudio::update(uint32_t now)
   }
   if (currentStatus == Status::RECORDING)
   {
-    if (streaming)
+    if (wakeCaptureStaged)
+    {
+      streamCaptureHealthy();
+    }
+    else if (streaming)
     {
       processStreaming();
     }
@@ -348,6 +417,8 @@ void RobotAudio::releaseHardware()
   // Keep samples alive and unchanged until both end() calls return.
   playbackPhase.store(PlaybackPhase::CANCELLED, std::memory_order_release);
   streamPhase.store(StreamStatus::CANCELLED, std::memory_order_release);
+  wakeWordMatched = false;
+  wakeCaptureStaged = false;
   captureStopping.store(true, std::memory_order_release);
   M5.Mic.end();
   M5.Mic.setBufferReleaseCallback(nullptr, nullptr);
@@ -396,7 +467,7 @@ uint32_t RobotAudio::completedFrameCount() const
 
 bool RobotAudio::borrowStream()
 {
-  if (!streaming || streamBorrowed || currentStatus != Status::RECORDING)
+  if (!streaming || streamBorrowed || wakeCaptureStaged || currentStatus != Status::RECORDING)
   {
     return false;
   }
@@ -430,21 +501,27 @@ bool RobotAudio::streamDrained() const
       == classifiedFrames.load(std::memory_order_acquire);
 }
 
-void RobotAudio::processStreaming()
+bool RobotAudio::streamCaptureHealthy()
 {
   if (!M5.Mic.isRunning())
   {
-    fail(Error::MICROPHONE_STOPPED);
-    return;
+    return fail(Error::MICROPHONE_STOPPED);
   }
   if (queueExhausted.load(std::memory_order_acquire))
   {
-    fail(Error::QUEUE_EXHAUSTED);
-    return;
+    return fail(Error::QUEUE_EXHAUSTED);
   }
   if (refillFailed.load(std::memory_order_acquire))
   {
-    fail(Error::RECORD_REQUEST);
+    return fail(Error::RECORD_REQUEST);
+  }
+  return true;
+}
+
+void RobotAudio::processStreaming()
+{
+  if (!streamCaptureHealthy())
+  {
     return;
   }
 
@@ -503,7 +580,8 @@ void RobotAudio::processStreaming()
 bool RobotAudio::prepareQueuedPlayback()
 {
   if (clipBorrowed || streamBorrowed || playbackProducerBorrowed
-      || currentStatus == Status::RECORDING || currentStatus == Status::PLAYING
+      || (currentStatus == Status::RECORDING && !wakeCaptureStaged)
+      || currentStatus == Status::PLAYING || currentStatus == Status::MONITORING
       || (playbackPrepared && currentStatus != Status::COMPLETE && currentStatus != Status::FAILED
           && playbackPhase.load(std::memory_order_acquire) != PlaybackPhase::CANCELLED))
   {

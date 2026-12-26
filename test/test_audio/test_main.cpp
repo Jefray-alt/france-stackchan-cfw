@@ -14,6 +14,8 @@ public:
   static void release(RobotAudio& audio) { audio.releaseCompletedClip(); }
   static bool borrowStream(RobotAudio& audio) { return audio.borrowStream(); }
   static void releaseStream(RobotAudio& audio) { audio.releaseStream(); }
+  static const int16_t* streamFrame(const RobotAudio& audio) { return audio.streamFrame(); }
+  static void releaseFrame(RobotAudio& audio) { audio.releaseStreamFrame(); }
   static void drainStream(RobotAudio& audio)
   {
     while (audio.streamFrame()) audio.releaseStreamFrame();
@@ -695,6 +697,95 @@ void test_reply_prepare_rejects_active_unborrowed_streaming_capture_without_muta
   captureRejectsPlaybackPreparation(true);
 }
 
+bool matchesFrame(void* context, const int16_t* samples, size_t count)
+{
+  TEST_ASSERT_EQUAL_UINT(RobotAudio::kFrameSamples, count);
+  return samples[0] == *static_cast<int16_t*>(context);
+}
+
+void test_wake_capture_preserves_post_match_frames_across_ring_wrap()
+{
+  RobotAudio audio;
+  unsigned starts = 0;
+  M5.Mic.onBegin = [&starts] { ++starts; };
+  TEST_ASSERT_TRUE(audio.startWakeMonitoring());
+  int16_t match = 1063;
+  for (unsigned frame = 0; frame < 128; ++frame)
+  {
+    M5.Mic.release(frame == 127 ? match : 0);
+    TEST_ASSERT_EQUAL(frame == 127, audio.pollWakeWord(matchesFrame, &match));
+  }
+  TEST_ASSERT_TRUE(audio.stageWakeCapture());
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_FALSE(RobotAudioTestAccess::borrowStream(audio));
+  for (int16_t voice = 2000; voice < 2045; ++voice)
+  {
+    frames(audio, 1, voice);
+  }
+  TEST_ASSERT_NULL(RobotAudioTestAccess::streamFrame(audio));
+  TEST_ASSERT_TRUE(audio.promoteWakeCapture());
+  TEST_ASSERT_TRUE(RobotAudioTestAccess::borrowStream(audio));
+  audio.update(900);
+  for (int16_t voice = 2000; voice < 2045; ++voice)
+  {
+    const auto* frame = RobotAudioTestAccess::streamFrame(audio);
+    TEST_ASSERT_NOT_NULL(frame);
+    TEST_ASSERT_EQUAL_INT16(voice, frame[0]);
+    TEST_ASSERT_EQUAL_INT16(voice, frame[RobotAudio::kFrameSamples - 1]);
+    RobotAudioTestAccess::releaseFrame(audio);
+  }
+  TEST_ASSERT_NULL(RobotAudioTestAccess::streamFrame(audio));
+  TEST_ASSERT_EQUAL_UINT(1, starts);
+  audio.stop();
+  RobotAudioTestAccess::releaseStream(audio);
+  audio.releasePlaybackProducer();
+}
+
+void test_wake_capture_cancels_without_reusing_borrowed_slots()
+{
+  RobotAudio audio;
+  TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+  TEST_ASSERT_FALSE(audio.startWakeMonitoring());
+  audio.stop();
+  audio.releasePlaybackProducer();
+
+  int16_t match = 1000;
+  for (bool attach : {false, true})
+  {
+    TEST_ASSERT_TRUE(audio.startWakeMonitoring());
+    M5.Mic.release(match);
+    TEST_ASSERT_TRUE(audio.pollWakeWord(matchesFrame, &match));
+    TEST_ASSERT_TRUE(audio.stageWakeCapture());
+    TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
+    if (!attach)
+    {
+      frames(audio, RobotAudio::kStreamFrames - 1, 2500);
+      assertStatus(audio, RobotAudio::Status::FAILED);
+      TEST_ASSERT_TRUE(audio.error() == RobotAudio::Error::QUEUE_EXHAUSTED);
+      TEST_ASSERT_NULL(RobotAudioTestAccess::streamFrame(audio));
+      audio.stop();
+      TEST_ASSERT_FALSE(audio.startWakeMonitoring());
+      audio.releasePlaybackProducer();
+      continue;
+    }
+
+    TEST_ASSERT_TRUE(audio.promoteWakeCapture());
+    TEST_ASSERT_TRUE(RobotAudioTestAccess::borrowStream(audio));
+    frames(audio, 1, 2500);
+    const auto* borrowed = RobotAudioTestAccess::streamFrame(audio);
+    TEST_ASSERT_NOT_NULL(borrowed);
+    audio.stop();
+    TEST_ASSERT_FALSE(M5.Mic.running);
+    TEST_ASSERT_FALSE(audio.startWakeMonitoring());
+    TEST_ASSERT_EQUAL_INT16(2500, borrowed[0]);
+    TEST_ASSERT_EQUAL_INT16(2500, borrowed[RobotAudio::kFrameSamples - 1]);
+    RobotAudioTestAccess::releaseStream(audio);
+    TEST_ASSERT_FALSE(audio.startWakeMonitoring());
+    audio.releasePlaybackProducer();
+  }
+  TEST_ASSERT_TRUE(audio.startWakeMonitoring());
+}
+
 int main()
 {
   UNITY_BEGIN();
@@ -719,5 +810,7 @@ int main()
   RUN_TEST(test_reply_newer_callback_tick_cannot_underflow_watchdog_and_worker_can_cancel);
   RUN_TEST(test_reply_prepare_rejects_active_standalone_capture_without_mutation);
   RUN_TEST(test_reply_prepare_rejects_active_unborrowed_streaming_capture_without_mutation);
+  RUN_TEST(test_wake_capture_preserves_post_match_frames_across_ring_wrap);
+  RUN_TEST(test_wake_capture_cancels_without_reusing_borrowed_slots);
   return UNITY_END();
 }
