@@ -271,6 +271,7 @@ void tick(RobotAudio& audio, uint32_t now)
 void test_reply_prebuffer_short_reply_and_volume_each_turn()
 {
   RobotAudio audio;
+  M5.Speaker.settings.magnification = 4; // CoreS3 configuration from M5.begin().
   TEST_ASSERT_TRUE(audio.prepareQueuedPlayback());
   TEST_ASSERT_EQUAL_UINT(65536, audio.playbackWritableBytes());
   TEST_ASSERT_EQUAL_UINT(65536, fakeHeap().bytes);
@@ -283,6 +284,7 @@ void test_reply_prebuffer_short_reply_and_volume_each_turn()
   assertStatus(audio, RobotAudio::Status::PLAYING);
   TEST_ASSERT_EQUAL_UINT(2, M5.Speaker.queued.size());
   TEST_ASSERT_EQUAL_UINT(16000, M5.Speaker.config().sample_rate);
+  TEST_ASSERT_EQUAL_UINT(4, M5.Speaker.config().magnification);
   for (const auto& request : M5.Speaker.queued)
   {
     TEST_ASSERT_EQUAL_UINT(24000, request.rate);
@@ -305,6 +307,7 @@ void test_reply_prebuffer_short_reply_and_volume_each_turn()
   TEST_ASSERT_TRUE(audio.finishQueuedPlayback());
   tick(audio, 101);
   TEST_ASSERT_EQUAL_UINT(1, M5.Speaker.queued.size());
+  TEST_ASSERT_EQUAL_UINT(4, M5.Speaker.config().magnification);
   TEST_ASSERT_EQUAL_UINT(7, M5.Speaker.queued.front().count);
   TEST_ASSERT_EQUAL_UINT(204, M5.Speaker.queued.front().masterVolume);
   TEST_ASSERT_EQUAL_UINT(255, M5.Speaker.queued.front().channelVolume);

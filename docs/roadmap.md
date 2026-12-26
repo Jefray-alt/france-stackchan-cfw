@@ -62,8 +62,9 @@ checks. [Implementation and validation record](plan/cloud-mascot.md)
 ## Remaining verification detail
 
 Playback now uses 80% master speaker volume for voice replies and local replay.
-Native tests check the setting on successive replies. Listening on CoreS3 is
-still needed to confirm loudness and clarity.
+The mixer uses M5Unified's CoreS3 default magnification of 4 in place of the
+firmware override of 12. Native tests check both settings on successive replies.
+Listening on CoreS3 is still needed to confirm loudness and clarity.
 
 Device evidence is user-reported. The exact flashed revision, Serial logs,
 cycle counts, and per-scenario results for clip tails, busy touches, sleep/wake,

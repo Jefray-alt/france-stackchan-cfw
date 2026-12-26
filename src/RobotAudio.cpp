@@ -254,9 +254,7 @@ bool RobotAudio::beginSpeaker()
 {
   // The capture task must release all buffers before the speaker takes I2S.
   M5.Mic.end();
-  auto config = M5.Speaker.config();
-  config.magnification = 12;
-  M5.Speaker.config(config);
+  const auto config = M5.Speaker.config();
   if (config.sample_rate == 0)
   {
     return fail(Error::SPEAKER_START);

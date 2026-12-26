@@ -106,7 +106,7 @@ reply. The face shows speaking from the first speaker block through underrun,
 rebuffering and final DMA drain. It returns idle only after `response.done`,
 speaker completion and worker cleanup. Replies have no total duration cap.
 Playback sets the master speaker volume to 80% (`204` on M5Unified's 0–255
-scale) and leaves the playback channel at full gain. The setting is
+scale) and uses M5Unified's default CoreS3 mixer gain. The volume setting is
 `kSpeakerVolume` in `src/RobotAudio.cpp`.
 
 The optional `assistant.transcript` prints once as `Assistant: <text>` after

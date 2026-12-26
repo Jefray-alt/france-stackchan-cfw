@@ -74,9 +74,10 @@ Twelve additional test_audio cases exercise queued gateway playback with a separ
 producer feeds 70 seconds of sample-exact 24 kHz PCM through repeated wrap with
 one allocation. The two-slot speaker fixture retains pointers until their own
 release callbacks, including delayed and out-of-order notifications after queue
-emptiness. Coverage includes backpressure, 80% master volume and full channel gain
-before every reply, short finished replies, underrun/rebuffering, final DMA tail,
-allocation/start/play/stopped/stalled errors, cancellation and cleanup admission.
+emptiness. Coverage includes backpressure, speaker volume and preservation of
+the CoreS3 mixer setting across replies, short finished replies,
+underrun/rebuffering, final DMA tail, allocation/start/play/stopped/stalled
+errors, cancellation and cleanup admission.
 Active standalone and unborrowed streaming capture reject playback preparation
 without allocation, driver teardown or state mutation, even with a failing heap.
 The capture-to-reply case retains the upload ring borrow while playback runs;
