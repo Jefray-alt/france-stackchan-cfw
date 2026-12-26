@@ -64,12 +64,13 @@ checks. [Implementation and validation record](plan/cloud-mascot.md)
 
 The upper-right fan follows the cloud in listening, speaking, happy,
 surprised, and touched. Speaking uses queued reply PCM levels. Sleepy shows
-three staggered floating symbols, confused shows a drifting question mark,
-and thinking keeps its three sequential dots. The standalone playground can
-exercise every cue. Native tests cover pose transitions, raster placement and
-queued audio amplitude. Both firmware environments build. CoreS3 checks still
-cover visual timing and readability, panel edges and flicker, frame timing,
-and alignment between the speaking marks and audible playback.
+three staggered Zs that grow as they rise and fade at the top. Confused shows
+a drifting question mark, and thinking keeps its three sequential dots. The
+standalone playground can exercise every cue. Native tests cover pose
+transitions, raster placement and queued audio amplitude. Both firmware
+environments build. CoreS3 checks still cover visual timing and readability,
+panel edges and flicker, frame timing, and alignment between the speaking
+marks and audible playback.
 [Playground controls and device verification](cloud-mascot.md#device-verification)
 
 ## Remaining verification detail

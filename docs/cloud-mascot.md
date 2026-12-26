@@ -63,9 +63,10 @@ Send lowercase serial commands terminated by Enter. `help` lists the commands.
 
 Run `state speaking`, then send `amplitude 0`, `amplitude 0.8`, and
 `amplitude auto` to compare the fan's response to quiet and loud input.
-Leave `state sleepy` active for several 2.5-second cycles to see the three
-staggered symbols rise, grow and fade, then switch to `state confused` or
-`state idle` to check that they clear. Run `state thinking`,
+Leave `state sleepy` active to watch each staggered Z start small near the
+cloud, grow as it rises, and fade at the top before reappearing at the bottom.
+Each Z spends 2.5 seconds on the path at default speed. Switch to
+`state confused` or `state idle` to check that the symbols clear. Run `state thinking`,
 `react happy 2000`, and `state listening` during the happy reaction to check
 that the cloud returns to listening. Manual state selection and bottom taps
 stop demo cycling. A tap higher up adds a touch reaction during the demo.

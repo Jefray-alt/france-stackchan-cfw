@@ -334,14 +334,15 @@ void CloudMascotRenderer::buildMarks(const MascotPose& pose, const Transform& tr
   {
     constexpr Point z[] = {{-0.35f, -0.4f}, {0.35f, -0.4f},
         {-0.35f, 0.4f}, {0.35f, 0.4f}};
-    constexpr float sizes[] = {9, 13, 19};
     for (int i = 0; i < 3; ++i)
     {
+      // All three Zs travel the same path, one third of a cycle apart.
       const float phase = std::fmod(time / 2.5 + i / 3.0, 1.0);
-      const float fade = ease(phase / 0.24f) * (1 - ease((phase - 0.60f) / 0.40f));
-      const Point center = transform(73 + 18 * i + 8 * phase, -48 - 17 * i - 12 * phase);
+      const float fade = ease(phase / 0.13f) * (1 - ease((phase - 0.72f) / 0.28f));
+      const Point center = transform(76 + 50 * phase, -49 - 55 * phase);
+      const float size = (7 + 14 * phase) * scale;
       const size_t first = markCount;
-      glyph(z, center, sizes[i] * scale * (0.82f + 0.29f * phase), pose.sleepSymbols * fade);
+      glyph(z, center, size, pose.sleepSymbols * fade);
       fitMarks(first);
     }
   }

@@ -333,12 +333,38 @@ namespace
     MascotPose pose;
     pose.sleepSymbols = 1;
     renderer.prepareFrame(pose, 0.4375);
-    const int small = countAccentPixels(renderer, 226, 52, 242, 72);
-    const int medium = countAccentPixels(renderer, 243, 31, 266, 52);
-    const int large = countAccentPixels(renderer, 267, 8, 288, 31);
+    const int small = countAccentPixels(renderer, 234, 47, 252, 64);
+    const int medium = countAccentPixels(renderer, 252, 26, 270, 46);
+    const int large = countAccentPixels(renderer, 270, 7, 290, 26);
     TEST_ASSERT_GREATER_THAN_INT(0, small);
     TEST_ASSERT_GREATER_THAN_INT(small, medium);
     TEST_ASSERT_GREATER_THAN_INT(medium, large);
+  }
+
+  void test_sleep_symbol_grows_along_the_path_then_fades_and_restarts()
+  {
+    CloudMascotRenderer renderer;
+    renderer.begin(320, 240);
+    MascotPose pose;
+    pose.sleepSymbols = 1;
+    constexpr uint16_t cream = 0xff9c;
+
+    renderer.prepareFrame(pose, 0.35);
+    const int small = countAccentPixels(renderer, 235, 49, 252, 65, cream);
+    TEST_ASSERT_GREATER_THAN_INT(0, small);
+
+    renderer.prepareFrame(pose, 1.70);
+    const int large = countAccentPixels(renderer, 260, 18, 282, 39, cream);
+    TEST_ASSERT_GREATER_THAN_INT(2 * small, large);
+
+    renderer.prepareFrame(pose, 2.30);
+    TEST_ASSERT_GREATER_THAN_INT(0, countAccentPixels(renderer, 277, 1, 295, 22));
+    TEST_ASSERT_EQUAL_INT(0, countAccentPixels(renderer, 277, 1, 295, 22, cream));
+    renderer.prepareFrame(pose, 2.48);
+    TEST_ASSERT_EQUAL_INT(0, countAccentPixels(renderer, 277, 1, 295, 22));
+
+    renderer.prepareFrame(pose, 2.85);
+    TEST_ASSERT_EQUAL_INT(small, countAccentPixels(renderer, 235, 49, 252, 65, cream));
   }
 
   void test_thinking_dots_peak_in_sequence()
@@ -404,6 +430,7 @@ int main()
   RUN_TEST(test_excitement_targets_follow_state_and_audio_then_fade);
   RUN_TEST(test_sleep_and_confusion_accessories_move_and_clear_on_exit);
   RUN_TEST(test_sleep_symbols_are_three_distinct_sizes);
+  RUN_TEST(test_sleep_symbol_grows_along_the_path_then_fades_and_restarts);
   RUN_TEST(test_thinking_dots_peak_in_sequence);
   RUN_TEST(test_touch_burst_settles_back_into_persistent_accessories);
   return UNITY_END();
