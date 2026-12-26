@@ -1,5 +1,7 @@
 #include "RobotController.h"
 
+#include <M5Unified.h>
+
 namespace
 {
   RobotTranscription::Error unavailableError(RobotTranscription::Readiness readiness)
@@ -31,6 +33,10 @@ void RobotController::update()
 {
   const bool wasPressed = M5.Touch.getDetail().wasPressed();
   const uint32_t now = millis();
+  if (wasPressed)
+  {
+    face.onTouch();
+  }
   const bool wasThinking = stateMachine.getState() == RobotState::THINKING;
   if (stateMachine.thinkingTimedOut(now))
   {

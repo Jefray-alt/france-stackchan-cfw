@@ -3,6 +3,7 @@
 #include <limits>
 #include <unity.h>
 
+#include "CloudMascotRenderer.h"
 #include "MascotAnimation.h"
 
 void setUp() {}
@@ -139,6 +140,50 @@ namespace
     TEST_ASSERT_GREATER_OR_EQUAL_INT(7, count);
     TEST_ASSERT_TRUE(varied);
   }
+
+  void test_neutral_cloud_has_two_eyes_and_the_requested_scale()
+  {
+    CloudMascotRenderer renderer;
+    renderer.begin(320, 240);
+    const auto bounds = renderer.prepareFrame(MascotPose{}, 0);
+    TEST_ASSERT_INT_WITHIN(6, 208, bounds.right - bounds.left);
+    TEST_ASSERT_INT_WITHIN(5, 39, bounds.top);
+
+    uint16_t pixels[320];
+    constexpr uint16_t darkEyes = 0x18c3;
+    renderer.drawRow(pixels, 0, 123, 320);
+    TEST_ASSERT_EQUAL_HEX16(darkEyes, pixels[133]);
+    TEST_ASSERT_EQUAL_HEX16(darkEyes, pixels[187]);
+    TEST_ASSERT_NOT_EQUAL(darkEyes, pixels[160]);
+    const uint16_t faceColor = pixels[160];
+    renderer.drawRow(pixels, 0, 147, 320);
+    TEST_ASSERT_NOT_EQUAL(darkEyes, pixels[160]);
+    TEST_ASSERT_NOT_EQUAL(faceColor, pixels[160]);
+
+    renderer.drawRow(pixels, 0, 179, 320);
+    TEST_ASSERT_NOT_EQUAL(CloudMascotRenderer::backgroundColor(), pixels[160]);
+    renderer.drawRow(pixels, 0, 190, 320);
+    TEST_ASSERT_EQUAL_HEX16(CloudMascotRenderer::backgroundColor(), pixels[160]);
+  }
+
+  void test_dirty_region_includes_the_previous_pose_and_clips_to_the_panel()
+  {
+    CloudMascotRenderer renderer;
+    renderer.begin(240, 320);
+    MascotPose pose;
+    pose.x = -35;
+    const auto first = renderer.prepareFrame(pose, 0);
+    pose.x = 115;
+    const auto dirty = renderer.prepareFrame(pose, 0.1);
+    TEST_ASSERT_EQUAL_INT(first.left, dirty.left);
+    TEST_ASSERT_EQUAL_INT(240, dirty.right);
+    uint16_t pixels[24];
+    renderer.drawRow(pixels, first.left, 168, 24);
+    for (const auto pixel : pixels)
+    {
+      TEST_ASSERT_EQUAL_HEX16(CloudMascotRenderer::backgroundColor(), pixel);
+    }
+  }
 }
 
 int main()
@@ -151,5 +196,7 @@ int main()
   RUN_TEST(test_speaking_amplitude_clamps_and_changes_pose);
   RUN_TEST(test_interpolation_tracks_elapsed_time);
   RUN_TEST(test_idle_blinks_have_variable_three_to_six_second_intervals);
+  RUN_TEST(test_neutral_cloud_has_two_eyes_and_the_requested_scale);
+  RUN_TEST(test_dirty_region_includes_the_previous_pose_and_clips_to_the_panel);
   return UNITY_END();
 }

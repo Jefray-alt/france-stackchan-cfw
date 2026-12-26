@@ -82,7 +82,11 @@ CoreS3 with the relevant firmware and gateway configuration.
 
 **Proposed commit:** `feat(display): render and integrate the cloud mascot`
 
-**Status and evidence:** Pending approval.
+**Status and evidence:** Self-reviewed. `pio test -e native` passed all 120
+tests, including RGB565 geometry, dirty bounds, and the controller touch hook.
+`pio run -e m5stack-cores3` succeeded with 42,292 bytes reported static RAM
+and a 641,247-byte program image. Inspected a host raster contact sheet of the
+nine states. LCD transfer, touch, and voice coexistence remain device checks.
 
 ### T3. Add the standalone playground and device guide
 

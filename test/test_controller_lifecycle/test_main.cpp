@@ -9,7 +9,6 @@
 
 // Compile the production controller against boundary fixtures. The transport and
 // renderer use their real declarations; only their hardware/RTOS methods differ.
-#define TFT_WHITE 0xffff
 #include "RobotController.h"
 
 namespace
@@ -52,6 +51,7 @@ namespace
   bool failAttachment = false;
   bool attached = false;
   RobotState displayed = RobotState::IDLE;
+  unsigned touchReactions = 0;
   std::vector<RobotState> displayedStates;
   std::vector<std::string> events;
 }
@@ -140,8 +140,13 @@ const char* RobotTranscription::errorMessage(Error)
 void FaceRenderer::begin()
 {
 }
-void FaceRenderer::update()
+bool FaceRenderer::update()
 {
+  return true;
+}
+void FaceRenderer::onTouch()
+{
+  ++touchReactions;
 }
 void FaceRenderer::setState(RobotState state)
 {
@@ -167,6 +172,7 @@ void setUp()
   workerResult = RobotTranscription::Result{};
   Serial.output.clear();
   displayed = RobotState::IDLE;
+  touchReactions = 0;
   displayedStates.clear();
   events.clear();
 }
@@ -177,8 +183,10 @@ void tearDown()
 void admitTap(RobotController& controller)
 {
   controller.begin();
+  const unsigned priorTouches = touchReactions;
   M5.Touch.pressed = true;
   controller.update();
+  TEST_ASSERT_EQUAL_UINT(priorTouches + 1, touchReactions);
   TEST_ASSERT_EQUAL_INT(static_cast<int>(RobotState::IDLE), static_cast<int>(displayed));
   TEST_ASSERT_FALSE(M5.Mic.running);
   gatewayReady = true;
@@ -196,6 +204,7 @@ void test_listening_and_watchdog_follow_successful_mic_start_and_attachment()
   };
   fakeMillis() = 300;
   controller.update();
+  TEST_ASSERT_EQUAL_UINT(1, touchReactions);
   TEST_ASSERT_TRUE(M5.Mic.running);
   TEST_ASSERT_TRUE(attached);
   TEST_ASSERT_EQUAL_UINT(3, events.size());

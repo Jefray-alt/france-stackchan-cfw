@@ -1,104 +1,114 @@
 #include "FaceRenderer.h"
 
+#include <M5Unified.h>
+#include <algorithm>
+#include <esp_random.h>
+
 void FaceRenderer::begin()
 {
-  lastBlink = millis();
-  draw();
+  M5.Display.setColorDepth(16);
+  M5.Display.fillScreen(CloudMascotRenderer::backgroundColor());
+  renderer.begin(M5.Display.width(), M5.Display.height());
+  animation.begin(esp_random());
+  render();
+  frameAt = updatedAt = micros();
 }
 
-void FaceRenderer::setState(RobotState newState)
+void FaceRenderer::setState(RobotState state)
 {
-  if (state == newState)
-  {
-    return;
-  }
-
-  state = newState;
-  draw();
-}
-
-void FaceRenderer::update()
-{
-  unsigned long now = millis();
-
-  if (state == RobotState::SLEEPING)
-  {
-    return;
-  }
-
-  if (!eyesClosed && now - lastBlink >= 3000)
-  {
-    eyesClosed = true;
-    lastBlink = now;
-    draw();
-  }
-  else if (eyesClosed && now - lastBlink >= 150)
-  {
-    eyesClosed = false;
-    lastBlink = now;
-    draw();
-  }
-}
-
-void FaceRenderer::draw()
-{
-  M5.Display.fillScreen(TFT_BLACK);
-
-  int cx = M5.Display.width() / 2;
-  int cy = M5.Display.height() / 2;
-
-  int mouthHeight = 12;
-  int eyeHeight = 55;
-
   switch (state)
   {
-  case RobotState::IDLE:
-    color = TFT_WHITE;
-    break;
-
-  case RobotState::LISTENING:
-    color = TFT_CYAN;
-    eyeHeight = 65;
-    mouthHeight = 5;
-    break;
-
-  case RobotState::THINKING:
-    color = TFT_YELLOW;
-    eyeHeight = 25;
-    mouthHeight = 8;
-    break;
-
-  case RobotState::SPEAKING:
-    color = TFT_GREEN;
-    mouthHeight = 30;
-    break;
-
-  case RobotState::SLEEPING:
-    eyesClosed = true;
-    eyeHeight = 5;
-    break;
+    case RobotState::IDLE: setState(MascotState::IDLE); break;
+    case RobotState::LISTENING: setState(MascotState::LISTENING); break;
+    case RobotState::THINKING: setState(MascotState::THINKING); break;
+    case RobotState::SPEAKING: setState(MascotState::SPEAKING); break;
+    case RobotState::SLEEPING: setState(MascotState::SLEEPY); break;
   }
+}
 
-  if (eyesClosed)
+void FaceRenderer::setState(MascotState state)
+{
+  advance(micros());
+  animation.setState(state);
+}
+
+void FaceRenderer::playReaction(MascotState state, uint32_t durationMs)
+{
+  advance(micros());
+  animation.playReaction(state, durationMs);
+}
+
+void FaceRenderer::setAudioAmplitude(float amplitude)
+{
+  advance(micros());
+  animation.setAudioAmplitude(amplitude);
+}
+
+void FaceRenderer::setSpeed(float speed)
+{
+  advance(micros());
+  animation.setSpeed(speed);
+}
+
+void FaceRenderer::onTouch()
+{
+  advance(micros());
+  animation.onTouch();
+}
+
+void FaceRenderer::advance(uint32_t now)
+{
+  animation.update((now - updatedAt) / 1000000.0f);
+  updatedAt = now;
+}
+
+bool FaceRenderer::update()
+{
+  const uint32_t now = micros();
+  const uint32_t elapsed = now - frameAt;
+  if (elapsed < kFramePeriodUs)
   {
-    eyeHeight = 5;
+    return false;
   }
 
-  int radius = min(18, eyeHeight / 2);
+  // Keep the fractional interval and skip any frames whose deadlines passed.
+  frameAt += (elapsed / kFramePeriodUs) * kFramePeriodUs;
+  advance(now);
+  render();
+  return true;
+}
 
-  // Left eye
-  M5.Display.fillRoundRect(
-      cx - 80, cy - 30 - eyeHeight / 2,
-      40, eyeHeight, radius, color);
+void FaceRenderer::render()
+{
+  const auto bounds = renderer.prepareFrame(animation.pose(), animation.animationTime());
+  if (bounds.left >= bounds.right || bounds.top >= bounds.bottom)
+  {
+    return;
+  }
 
-  // Right eye
-  M5.Display.fillRoundRect(
-      cx + 40, cy - 30 - eyeHeight / 2,
-      40, eyeHeight, radius, color);
-
-  // Mouth
-  M5.Display.fillRoundRect(
-      cx - 18, cy + 35,
-      36, mouthHeight,
-      min(18, mouthHeight / 2), color);
+  auto& display = M5.Display;
+  display.startWrite();
+  for (int left = bounds.left; left < bounds.right; left += kStripWidth)
+  {
+    const int width = std::min(kStripWidth, bounds.right - left);
+    display.setAddrWindow(left, bounds.top, width, bounds.bottom - bounds.top);
+    for (int top = bounds.top; top < bounds.bottom; top += kStripRows)
+    {
+      const int rows = std::min(kStripRows, bounds.bottom - top);
+      for (int row = 0; row < rows; ++row)
+      {
+        renderer.drawRow(strip + row * width, left, top + row, width);
+      }
+      const int pixels = rows * width;
+      for (int i = 0; i < pixels; ++i)
+      {
+        strip[i] = __builtin_bswap16(strip[i]);
+      }
+      // Use a single DMA-sized strip in panel byte order. M5GFX falls back to
+      // synchronous writes on buses without DMA. Reuse starts after transfer.
+      display.writePixelsDMA(strip, pixels, false);
+      display.waitDMA();
+    }
+  }
+  display.endWrite();
 }
