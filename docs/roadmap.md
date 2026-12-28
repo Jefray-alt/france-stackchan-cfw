@@ -114,6 +114,10 @@ playback issue has no confirmed diagnosis in this record.
 
 ## Development workflow
 
+The CoreS3 build pins Espressif32 8.0.0 (Arduino-ESP32 3.3.12) for the WebSocket
+handshake's Mbed TLS API. The build fix was verified on the host. The existing
+CoreS3 voice regression checks above still require a device run.
+
 The planning and review documents are adapted from `doc-ai-node`; see the
 [migration plan](plan/development-workflow.md) for the source revision,
 decisions, and checks. That migration did not validate hardware; the later user

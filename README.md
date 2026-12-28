@@ -48,12 +48,11 @@ If `pio` is unavailable in your shell, use the PlatformIO terminal in VS Code.
 For a standard IDE-managed installation, the equivalent executable is
 `~/.platformio/penv/bin/pio`.
 
-The default `m5stack-cores3` environment selects `espressif32`, board
-`m5stack-cores3`, Arduino, and `m5stack/M5Unified`. A separate `native` environment
-runs host tests. M5Unified is pinned to 0.3.0 for its microphone buffer-release
-callback.
-Other dependency versions remain unpinned; record resolved versions when
-investigating differences between machines.
+The default `m5stack-cores3` environment pins Espressif32 to 8.0.0 (Arduino-ESP32
+3.3.12). This SDK exposes the Mbed TLS SHA-1 API used by the WebSocket handshake.
+Espressif32 9.0.0 ships Mbed TLS 4, which made that API private. M5Unified is
+pinned to 0.3.0 for its microphone buffer-release callback. A separate `native`
+environment runs host tests.
 
 The `mascot-playground` environment builds a standalone animation demo with
 serial state controls, simulated audio, and FPS and memory readings. See the
